@@ -767,9 +767,18 @@ fun executeGeminiRequest(
         partsArray.put(JSONObject().put("inline_data", inlineData))
     }
 
+    val thinkingConfig = JSONObject().apply {
+        // 1024 tokens allows full spatial estimation + macro math verification
+        // Set to 0 to disable thinking, or up to 2048 for maximum depth
+        put("thinking_budget", 1024)
+    }
+
     val requestBodyJson = JSONObject().apply {
         put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
-        put("generationConfig", JSONObject().put("response_mime_type", "application/json"))
+        put("generationConfig", JSONObject().apply {
+            put("response_mime_type", "application/json")
+            put("thinking_config", thinkingConfig)
+        })
     }
 
     val request = Request.Builder()
