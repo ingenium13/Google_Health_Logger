@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Refresh
@@ -40,8 +41,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.core.content.edit
 import androidx.core.content.FileProvider
+import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
@@ -99,8 +100,19 @@ enum class MealSelection(val label: String, val healthConnectType: Int) {
     SNACK("Snack", MealType.MEAL_TYPE_SNACK)
 }
 
+data class NutritionItem(
+    val name: String,
+    val quantity: String,
+    val unit: String,
+    val calories: String,
+    val protein: String,
+    val carbs: String,
+    val fat: String,
+    val fiber: String
+)
+
 data class GeminiExecutionResult(
-    val json: JSONObject,
+    val items: List<NutritionItem>,
     val usedPaidTier: Boolean
 )
 
@@ -112,7 +124,6 @@ fun NutritionLoggerScreen() {
     val scrollState = rememberScrollState()
 
     val prefs = remember { context.getSharedPreferences("gemini_prefs", Context.MODE_PRIVATE) }
-    // Migrate legacy 'api_key' to 'free_api_key' if present
     var freeApiKey by remember {
         mutableStateOf(prefs.getString("free_api_key", null) ?: prefs.getString("api_key", "") ?: "")
     }
@@ -129,16 +140,8 @@ fun NutritionLoggerScreen() {
     var selectedTime by remember { mutableStateOf(LocalTime.now()) }
     var selectedMeal by remember { mutableStateOf(MealSelection.AUTO) }
 
-    // Review & Edit state
-    var hasReviewData by remember { mutableStateOf(false) }
-    var reviewFoodName by remember { mutableStateOf("") }
-    var reviewQuantity by remember { mutableStateOf("") }
-    var reviewUnit by remember { mutableStateOf("") }
-    var reviewCalories by remember { mutableStateOf("") }
-    var reviewProtein by remember { mutableStateOf("") }
-    var reviewCarbs by remember { mutableStateOf("") }
-    var reviewFat by remember { mutableStateOf("") }
-    var reviewFiber by remember { mutableStateOf("") }
+    // Multi-item review list
+    val reviewItems = remember { mutableStateListOf<NutritionItem>() }
 
     var isAnalyzing by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
@@ -403,21 +406,13 @@ fun NutritionLoggerScreen() {
                             onStatusUpdate = { update -> statusMessage = update }
                         )
 
-                        val resultJson = executionResult.json
-                        reviewFoodName = resultJson.optString("food_name", "Logged Food")
-                        reviewQuantity = formatNumber(resultJson.optDouble("quantity", 1.0))
-                        reviewUnit = resultJson.optString("unit", "serving")
-                        reviewCalories = formatNumber(resultJson.optDouble("calories", 0.0))
-                        reviewProtein = formatNumber(resultJson.optDouble("protein_g", 0.0))
-                        reviewCarbs = formatNumber(resultJson.optDouble("carbs_g", 0.0))
-                        reviewFat = formatNumber(resultJson.optDouble("fat_g", 0.0))
-                        reviewFiber = formatNumber(resultJson.optDouble("fiber_g", 0.0))
-                        hasReviewData = true
+                        reviewItems.clear()
+                        reviewItems.addAll(executionResult.items)
 
                         statusMessage = if (executionResult.usedPaidTier) {
-                            "Free tier was busy/unavailable. Successfully retrieved using Paid Tier fallback!"
+                            "Free tier unavailable. Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
                         } else {
-                            "Successfully retrieved using Free Tier!"
+                            "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier!"
                         }
                     } catch (e: Exception) {
                         statusMessage = "Error: ${e.localizedMessage}"
@@ -434,15 +429,21 @@ fun NutritionLoggerScreen() {
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Analyzing...")
             } else {
-                Icon(if (hasReviewData) Icons.Default.Refresh else Icons.Default.Edit, contentDescription = null)
+                Icon(if (reviewItems.isNotEmpty()) Icons.Default.Refresh else Icons.Default.Edit, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(if (hasReviewData) "Re-analyze with Gemini" else "Analyze with Gemini")
+                Text(if (reviewItems.isNotEmpty()) "Re-analyze with Gemini" else "Analyze with Gemini")
             }
         }
 
-        // Review & Edit Card
-        if (hasReviewData) {
+        // Multi-Item Review & Edit Section
+        if (reviewItems.isNotEmpty()) {
             Spacer(modifier = Modifier.height(20.dp))
+
+            // Compute total macros across all parsed dishes
+            val totalCal = reviewItems.sumOf { it.calories.toDoubleOrNull() ?: 0.0 }
+            val totalP = reviewItems.sumOf { it.protein.toDoubleOrNull() ?: 0.0 }
+            val totalC = reviewItems.sumOf { it.carbs.toDoubleOrNull() ?: 0.0 }
+            val totalF = reviewItems.sumOf { it.fat.toDoubleOrNull() ?: 0.0 }
 
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -450,109 +451,132 @@ fun NutritionLoggerScreen() {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        "Review & Edit Nutrition Info",
+                        "Review & Edit Items (${reviewItems.size})",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        "Verify or adjust values before writing to Health Connect:",
-                        style = MaterialTheme.typography.bodySmall
+                        "Total: ${formatNumber(totalCal)} kcal | P: ${formatNumber(totalP)}g | C: ${formatNumber(totalC)}g | F: ${formatNumber(totalF)}g",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = reviewFoodName,
-                            onValueChange = { reviewFoodName = it },
-                            label = { Text("Food Name") },
-                            modifier = Modifier.weight(2f),
-                            singleLine = true
-                        )
+                    // Editable card for each food item
+                    reviewItems.forEachIndexed { index, item ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = item.name,
+                                        onValueChange = { reviewItems[index] = item.copy(name = it) },
+                                        label = { Text("Food Name") },
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
 
-                        OutlinedTextField(
-                            value = reviewQuantity,
-                            onValueChange = { reviewQuantity = it },
-                            label = { Text("Qty") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true
-                        )
+                                    if (reviewItems.size > 1) {
+                                        IconButton(onClick = { reviewItems.removeAt(index) }) {
+                                            Icon(
+                                                Icons.Default.DeleteOutline,
+                                                contentDescription = "Delete Item",
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+                                }
 
-                        OutlinedTextField(
-                            value = reviewUnit,
-                            onValueChange = { reviewUnit = it },
-                            label = { Text("Unit") },
-                            modifier = Modifier.weight(1.2f),
-                            singleLine = true
-                        )
-                    }
+                                Spacer(modifier = Modifier.height(8.dp))
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = item.quantity,
+                                        onValueChange = { reviewItems[index] = item.copy(quantity = it) },
+                                        label = { Text("Qty") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = reviewCalories,
-                            onValueChange = { reviewCalories = it },
-                            label = { Text("Calories (kcal)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true
-                        )
+                                    OutlinedTextField(
+                                        value = item.unit,
+                                        onValueChange = { reviewItems[index] = item.copy(unit = it) },
+                                        label = { Text("Unit") },
+                                        modifier = Modifier.weight(1.2f),
+                                        singleLine = true
+                                    )
 
-                        OutlinedTextField(
-                            value = reviewProtein,
-                            onValueChange = { reviewProtein = it },
-                            label = { Text("Protein (g)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true
-                        )
-                    }
+                                    OutlinedTextField(
+                                        value = item.calories,
+                                        onValueChange = { reviewItems[index] = item.copy(calories = it) },
+                                        label = { Text("kcal") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                }
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                                Spacer(modifier = Modifier.height(8.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = reviewCarbs,
-                            onValueChange = { reviewCarbs = it },
-                            label = { Text("Carbs (g)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true
-                        )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = item.protein,
+                                        onValueChange = { reviewItems[index] = item.copy(protein = it) },
+                                        label = { Text("P (g)") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
 
-                        OutlinedTextField(
-                            value = reviewFat,
-                            onValueChange = { reviewFat = it },
-                            label = { Text("Fat (g)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true
-                        )
+                                    OutlinedTextField(
+                                        value = item.carbs,
+                                        onValueChange = { reviewItems[index] = item.copy(carbs = it) },
+                                        label = { Text("C (g)") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
 
-                        OutlinedTextField(
-                            value = reviewFiber,
-                            onValueChange = { reviewFiber = it },
-                            label = { Text("Fiber (g)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true
-                        )
+                                    OutlinedTextField(
+                                        value = item.fat,
+                                        onValueChange = { reviewItems[index] = item.copy(fat = it) },
+                                        label = { Text("F (g)") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+
+                                    OutlinedTextField(
+                                        value = item.fiber,
+                                        onValueChange = { reviewItems[index] = item.copy(fiber = it) },
+                                        label = { Text("Fib (g)") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Confirm and Log Button
+                    // Confirm and Log All Items Button
                     Button(
                         onClick = {
                             coroutineScope.launch {
@@ -568,39 +592,36 @@ fun NutritionLoggerScreen() {
                                 }
 
                                 try {
-                                    val formattedName = if (reviewQuantity.isNotBlank() && reviewUnit.isNotBlank()) {
-                                        "$reviewFoodName ($reviewQuantity $reviewUnit)"
-                                    } else {
-                                        reviewFoodName
+                                    val records = reviewItems.map { itm ->
+                                        val formattedName = if (itm.quantity.isNotBlank() && itm.unit.isNotBlank()) {
+                                            "${itm.name} (${itm.quantity} ${itm.unit})"
+                                        } else {
+                                            itm.name
+                                        }
+
+                                        buildNutritionRecord(
+                                            foodName = formattedName,
+                                            calories = itm.calories.toDoubleOrNull() ?: 0.0,
+                                            protein = itm.protein.toDoubleOrNull() ?: 0.0,
+                                            carbs = itm.carbs.toDoubleOrNull() ?: 0.0,
+                                            fat = itm.fat.toDoubleOrNull() ?: 0.0,
+                                            fiber = itm.fiber.toDoubleOrNull() ?: 0.0,
+                                            date = selectedDate,
+                                            time = selectedTime,
+                                            mealSelection = selectedMeal
+                                        )
                                     }
 
-                                    val record = buildNutritionRecord(
-                                        foodName = formattedName,
-                                        calories = reviewCalories.toDoubleOrNull() ?: 0.0,
-                                        protein = reviewProtein.toDoubleOrNull() ?: 0.0,
-                                        carbs = reviewCarbs.toDoubleOrNull() ?: 0.0,
-                                        fat = reviewFat.toDoubleOrNull() ?: 0.0,
-                                        fiber = reviewFiber.toDoubleOrNull() ?: 0.0,
-                                        date = selectedDate,
-                                        time = selectedTime,
-                                        mealSelection = selectedMeal
-                                    )
-
                                     if (healthConnectClient != null) {
-                                        healthConnectClient.insertRecords(listOf(record))
-                                        val cal = record.energy?.inKilocalories?.toInt() ?: 0
-                                        val p = record.protein?.inGrams?.toInt() ?: 0
-                                        val c = record.totalCarbohydrate?.inGrams?.toInt() ?: 0
-                                        val f = record.totalFat?.inGrams?.toInt() ?: 0
-                                        statusMessage = "Logged to Google Health:\n${record.name} — $cal kcal (P:${p}g, C:${c}g, F:${f}g)"
+                                        healthConnectClient.insertRecords(records)
+                                        statusMessage = "Logged ${records.size} item(s) to Google Health!\nTotal: ${formatNumber(totalCal)} kcal (P:${formatNumber(totalP)}g, C:${formatNumber(totalC)}g, F:${formatNumber(totalF)}g)"
 
-                                        // Reset inputs and close review card
+                                        // Reset inputs on success
                                         selectedImages.clear()
                                         promptText = ""
-                                        hasReviewData = false
+                                        reviewItems.clear()
                                     } else {
-                                        val cal = record.energy?.inKilocalories?.toInt() ?: 0
-                                        statusMessage = "Calculated (Health Connect unavailable):\n${record.name} — $cal kcal"
+                                        statusMessage = "Calculated (Health Connect unavailable):\nTotal: ${formatNumber(totalCal)} kcal across ${records.size} item(s)"
                                     }
                                 } catch (e: Exception) {
                                     statusMessage = "Error: ${e.localizedMessage}"
@@ -626,7 +647,7 @@ fun NutritionLoggerScreen() {
                     Spacer(modifier = Modifier.height(8.dp))
 
                     OutlinedButton(
-                        onClick = { hasReviewData = false },
+                        onClick = { reviewItems.clear() },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Discard Estimate")
@@ -697,7 +718,6 @@ suspend fun callGeminiWithFailover(
     images: List<Uri>,
     onStatusUpdate: (String) -> Unit
 ): GeminiExecutionResult = withContext(Dispatchers.IO) {
-    // 1. Process and compress all images once in memory
     val inlineDataList = images.map { uri ->
         val base64Data = processAndCompressImage(context, uri)
         JSONObject().apply {
@@ -706,26 +726,24 @@ suspend fun callGeminiWithFailover(
         }
     }
 
-    // 2. Attempt Free Tier first if present
     if (freeKey.isNotBlank()) {
         try {
-            val result = executeGeminiRequest(freeKey, prompt, inlineDataList)
-            return@withContext GeminiExecutionResult(result, usedPaidTier = false)
+            val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
+            return@withContext GeminiExecutionResult(items, usedPaidTier = false)
         } catch (e: Exception) {
-            // Check if we can fail over to Paid Tier
             if (paidKey.isNotBlank()) {
                 withContext(Dispatchers.Main) {
                     onStatusUpdate("Free Tier unavailable (${e.message}). Retrying with Paid Tier...")
                 }
-                val result = executeGeminiRequest(paidKey, prompt, inlineDataList)
-                return@withContext GeminiExecutionResult(result, usedPaidTier = true)
+                val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
+                return@withContext GeminiExecutionResult(items, usedPaidTier = true)
             } else {
                 throw e
             }
         }
     } else if (paidKey.isNotBlank()) {
-        val result = executeGeminiRequest(paidKey, prompt, inlineDataList)
-        return@withContext GeminiExecutionResult(result, usedPaidTier = true)
+        val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
+        return@withContext GeminiExecutionResult(items, usedPaidTier = true)
     } else {
         throw Exception("No API key provided. Please configure an API key.")
     }
@@ -735,7 +753,7 @@ fun executeGeminiRequest(
     apiKey: String,
     prompt: String,
     inlineDataList: List<JSONObject>
-): JSONObject {
+): List<NutritionItem> {
     val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -745,20 +763,23 @@ fun executeGeminiRequest(
 
     val systemInstruction = """
         You are an expert nutrition calculator. Analyze all attached images (nutrition labels, meal plates, ingredients) and the user note.
-        1. If a label is present, prioritize its exact macro numbers and scale them to the portion described or seen. If no label is present, search the internet for nutrition information, and prioritize sources from the manufacturer, store, or restaurant indicated in the user note or in an attached image. For example, foods from Costco should prioritize nutrition information sourced from costco.com if no nutrition label is provided. 
+        1. If a label is present, prioritize its exact macro numbers and scale them to the portion described or seen. If no label is present, search the internet for nutrition information, and prioritize sources from the manufacturer, store, or restaurant indicated in the user note or in an attached image. For example, foods from Costco should prioritize nutrition information sourced from costco.com if no nutrition label is provided.
         2. If estimating meals, use plate scale cues and standard cooked food densities.
-        3. Extract the food name, the estimated or user-specified numeric quantity, and the unit of measure (e.g., 'g', 'oz', 'servings', 'pieces', 'cups').
-        4. Return strictly a JSON object with this format:
-        {
-         "food_name": "Base food name without quantity",
-         "quantity": 20.0,
-         "unit": "grams",
-         "calories": 0.0,
-         "protein_g": 0.0,
-         "carbs_g": 0.0,
-         "fat_g": 0.0,
-         "fiber_g": 0.0
-        }
+        3. Extract the food name, numeric quantity, and unit of measure (e.g., 'g', 'oz', 'servings', 'portion', 'order', 'pieces').
+        4. Return strictly valid JSON. If multiple foods or dishes are mentioned or seen, return a JSON array containing an object for each food item. If a single food is logged, you may return a single object or an array of one item.
+        Format:
+        [
+          {
+            "food_name": "Food name",
+            "quantity": 1.0,
+            "unit": "serving",
+            "calories": 0.0,
+            "protein_g": 0.0,
+            "carbs_g": 0.0,
+            "fat_g": 0.0,
+            "fiber_g": 0.0
+          }
+        ]
     """.trimIndent()
 
     partsArray.put(JSONObject().put("text", "$systemInstruction\nUser Note: $prompt"))
@@ -767,17 +788,10 @@ fun executeGeminiRequest(
         partsArray.put(JSONObject().put("inline_data", inlineData))
     }
 
-    val thinkingConfig = JSONObject().apply {
-        // 1024 tokens allows full spatial estimation + macro math verification
-        // Set to 0 to disable thinking, or up to 2048 for maximum depth
-        put("thinking_budget", 1024)
-    }
-
     val requestBodyJson = JSONObject().apply {
         put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
         put("generationConfig", JSONObject().apply {
             put("response_mime_type", "application/json")
-            put("thinking_config", thinkingConfig)
         })
     }
 
@@ -790,19 +804,56 @@ fun executeGeminiRequest(
     val responseBody = response.body.string().ifBlank {
         throw Exception("Empty response from Gemini")
     }
+
     if (!response.isSuccessful) {
         throw Exception("HTTP ${response.code}: $responseBody")
     }
 
     val root = JSONObject(responseBody)
-    val textContent = root.getJSONArray("candidates")
+    var textContent = root.getJSONArray("candidates")
         .getJSONObject(0)
         .getJSONObject("content")
         .getJSONArray("parts")
         .getJSONObject(0)
         .getString("text")
+        .trim()
 
-    return JSONObject(textContent)
+    // Strip markdown code fences if present
+    if (textContent.startsWith("```json")) {
+        textContent = textContent.removePrefix("```json").trim()
+    }
+    if (textContent.startsWith("```")) {
+        textContent = textContent.removePrefix("```").trim()
+    }
+    if (textContent.endsWith("```")) {
+        textContent = textContent.removeSuffix("```").trim()
+    }
+
+    // Safely parse either a JSONArray or a single JSONObject
+    val jsonArray = if (textContent.startsWith("[")) {
+        JSONArray(textContent)
+    } else {
+        JSONArray().apply { put(JSONObject(textContent)) }
+    }
+
+    val resultList = mutableListOf<NutritionItem>()
+    for (i in 0 until jsonArray.length()) {
+        val obj = jsonArray.getJSONObject(i)
+        resultList.add(
+            NutritionItem(
+                name = obj.optString("food_name", "Logged Food"),
+                quantity = formatNumber(obj.optDouble("quantity", 1.0)),
+                unit = obj.optString("unit", "serving"),
+                calories = formatNumber(obj.optDouble("calories", 0.0)),
+                protein = formatNumber(obj.optDouble("protein_g", 0.0)),
+                carbs = formatNumber(obj.optDouble("carbs_g", 0.0)),
+                fat = formatNumber(obj.optDouble("fat_g", 0.0)),
+                fiber = formatNumber(obj.optDouble("fiber_g", 0.0))
+            )
+        )
+    }
+
+    return resultList
 }
 
 fun buildNutritionRecord(
