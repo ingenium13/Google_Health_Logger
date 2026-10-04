@@ -7,7 +7,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
@@ -17,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -83,13 +83,7 @@ class MainActivity : ComponentActivity() {
             val darkTheme = isSystemInDarkTheme()
 
             // Dynamic Material 3 color schemes (following system theme and wallpaper accent)
-            val colorScheme = when {
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                    if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-                }
-                darkTheme -> darkColorScheme()
-                else -> lightColorScheme()
-            }
+            val colorScheme = if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
 
             // Dynamically synchronize status bar and nav bar icons with current theme
             val view = LocalView.current
@@ -154,6 +148,9 @@ fun NutritionLoggerScreen() {
     }
     var paidApiKey by remember {
         mutableStateOf(prefs.getString("paid_api_key", "") ?: "")
+    }
+    var tryFreeTierFirst by remember {
+        mutableStateOf(prefs.getBoolean("try_free_tier_first", true))
     }
 
     var promptText by remember { mutableStateOf("") }
@@ -252,6 +249,31 @@ fun NutritionLoggerScreen() {
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    tryFreeTierFirst = !tryFreeTierFirst
+                    prefs.edit { putBoolean("try_free_tier_first", tryFreeTierFirst) }
+                }
+        ) {
+            Checkbox(
+                checked = tryFreeTierFirst,
+                onCheckedChange = { checked ->
+                    tryFreeTierFirst = checked
+                    prefs.edit { putBoolean("try_free_tier_first", checked) }
+                }
+            )
+            Text(
+                text = "Try Free Tier API Key first",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+        }
 
         Spacer(modifier = Modifier.height(16.dp))
 
@@ -437,12 +459,17 @@ fun NutritionLoggerScreen() {
 
                 coroutineScope.launch {
                     isAnalyzing = true
-                    statusMessage = "Analyzing with Gemini 3.8 Flash (trying Free tier)..."
+                    statusMessage = if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
+                        "Analyzing with Gemini (trying Free tier)..."
+                    } else {
+                        "Analyzing with Gemini (using Paid tier)..."
+                    }
                     try {
                         val executionResult = callGeminiWithFailover(
                             context = context,
                             freeKey = freeApiKey.trim(),
                             paidKey = paidApiKey.trim(),
+                            tryFreeFirst = tryFreeTierFirst,
                             prompt = promptText,
                             images = selectedImages,
                             onStatusUpdate = { update -> statusMessage = update }
@@ -452,7 +479,11 @@ fun NutritionLoggerScreen() {
                         reviewItems.addAll(executionResult.items)
 
                         statusMessage = if (executionResult.usedPaidTier) {
-                            "Free tier unavailable. Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
+                            if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
+                                "Free tier unavailable. Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
+                            } else {
+                                "Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
+                            }
                         } else {
                             "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier!"
                         }
@@ -757,6 +788,7 @@ suspend fun callGeminiWithFailover(
     context: Context,
     freeKey: String,
     paidKey: String,
+    tryFreeFirst: Boolean,
     prompt: String,
     images: List<Uri>,
     onStatusUpdate: (String) -> Unit
@@ -769,7 +801,9 @@ suspend fun callGeminiWithFailover(
         }
     }
 
-    if (freeKey.isNotBlank()) {
+    val canTryFree = tryFreeFirst && freeKey.isNotBlank()
+
+    if (canTryFree) {
         try {
             val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
             return@withContext GeminiExecutionResult(items, usedPaidTier = false)
@@ -787,6 +821,9 @@ suspend fun callGeminiWithFailover(
     } else if (paidKey.isNotBlank()) {
         val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
         return@withContext GeminiExecutionResult(items, usedPaidTier = true)
+    } else if (freeKey.isNotBlank()) {
+        val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
+        return@withContext GeminiExecutionResult(items, usedPaidTier = false)
     } else {
         throw Exception("No API key provided. Please configure an API key.")
     }
