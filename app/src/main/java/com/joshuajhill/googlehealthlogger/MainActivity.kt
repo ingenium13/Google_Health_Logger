@@ -1,11 +1,13 @@
 package com.joshuajhill.googlehealthlogger
 
+import android.app.Activity
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
@@ -16,6 +18,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -74,15 +78,36 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Force dark status bar icons and text on light background
-        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
-
         setContent {
-            MaterialTheme {
+            val context = LocalContext.current
+            val darkTheme = isSystemInDarkTheme()
+
+            // Dynamic Material 3 color schemes (following system theme and wallpaper accent)
+            val colorScheme = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                    if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+                }
+                darkTheme -> darkColorScheme()
+                else -> lightColorScheme()
+            }
+
+            // Dynamically synchronize status bar and nav bar icons with current theme
+            val view = LocalView.current
+            if (!view.isInEditMode) {
+                SideEffect {
+                    val window = (view.context as Activity).window
+                    val insetsController = WindowCompat.getInsetsController(window, view)
+                    // When darkTheme is true, light status bar icons are needed (isAppearanceLightStatusBars = false)
+                    // When darkTheme is false, dark status bar icons are needed (isAppearanceLightStatusBars = true)
+                    insetsController.isAppearanceLightStatusBars = !darkTheme
+                    insetsController.isAppearanceLightNavigationBars = !darkTheme
+                }
+            }
+
+            MaterialTheme(colorScheme = colorScheme) {
+                // Surface fills the entire window edge-to-edge so the background color extends behind the status bar
                 Surface(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .safeDrawingPadding(),
+                    modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
                     NutritionLoggerScreen()
@@ -191,10 +216,15 @@ fun NutritionLoggerScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .safeDrawingPadding() // Ensures inputs/buttons remain inside safe touch boundaries
             .padding(16.dp)
             .verticalScroll(scrollState)
     ) {
-        Text("Gemini Food & Macro Logger", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            text = "Gemini Food & Macro Logger",
+            style = MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.onBackground
+        )
         Spacer(modifier = Modifier.height(12.dp))
 
         // Free API Key (Primary)
@@ -238,7 +268,11 @@ fun NutritionLoggerScreen() {
         Spacer(modifier = Modifier.height(16.dp))
 
         // Photos Section
-        Text("Attached Photos (${selectedImages.size})", style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = "Attached Photos (${selectedImages.size})",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onBackground
+        )
         Spacer(modifier = Modifier.height(8.dp))
 
         Row(
@@ -320,7 +354,11 @@ fun NutritionLoggerScreen() {
         Spacer(modifier = Modifier.height(16.dp))
 
         // Meal Selection
-        Text("Meal (Optional)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = "Meal (Optional)",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onBackground
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -339,7 +377,11 @@ fun NutritionLoggerScreen() {
         Spacer(modifier = Modifier.height(16.dp))
 
         // Date & Time Selectors
-        Text("Date & Time (Optional)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = "Date & Time (Optional)",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onBackground
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -439,7 +481,6 @@ fun NutritionLoggerScreen() {
         if (reviewItems.isNotEmpty()) {
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Compute total macros across all parsed dishes
             val totalCal = reviewItems.sumOf { it.calories.toDoubleOrNull() ?: 0.0 }
             val totalP = reviewItems.sumOf { it.protein.toDoubleOrNull() ?: 0.0 }
             val totalC = reviewItems.sumOf { it.carbs.toDoubleOrNull() ?: 0.0 }
@@ -463,7 +504,6 @@ fun NutritionLoggerScreen() {
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Editable card for each food item
                     reviewItems.forEachIndexed { index, item ->
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -576,7 +616,6 @@ fun NutritionLoggerScreen() {
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Confirm and Log All Items Button
                     Button(
                         onClick = {
                             coroutineScope.launch {
@@ -616,7 +655,6 @@ fun NutritionLoggerScreen() {
                                         healthConnectClient.insertRecords(records)
                                         statusMessage = "Logged ${records.size} item(s) to Google Health!\nTotal: ${formatNumber(totalCal)} kcal (P:${formatNumber(totalP)}g, C:${formatNumber(totalC)}g, F:${formatNumber(totalF)}g)"
 
-                                        // Reset inputs on success
                                         selectedImages.clear()
                                         promptText = ""
                                         reviewItems.clear()
@@ -664,7 +702,12 @@ fun NutritionLoggerScreen() {
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(text = msg, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = msg,
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -829,7 +872,6 @@ fun executeGeminiRequest(
         textContent = textContent.removeSuffix("```").trim()
     }
 
-    // Safely parse either a JSONArray or a single JSONObject
     val jsonArray = if (textContent.startsWith("[")) {
         JSONArray(textContent)
     } else {
