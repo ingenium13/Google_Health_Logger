@@ -1,6 +1,7 @@
 package com.joshuajhill.googlehealthlogger
 
 import android.app.Activity
+import android.app.Application
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
@@ -36,7 +37,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +55,9 @@ import androidx.health.connect.client.records.MealType
 import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.units.Energy
 import androidx.health.connect.client.units.Mass
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.rememberAsyncImagePainter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -102,7 +105,7 @@ class MainActivity : ComponentActivity() {
                 // Surface fills the entire window edge-to-edge so the background color extends behind the status bar
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
+                    color = MaterialTheme.colorScheme.background,
                 ) {
                     NutritionLoggerScreen()
                 }
@@ -127,47 +130,208 @@ data class NutritionItem(
     val protein: String,
     val carbs: String,
     val fat: String,
-    val fiber: String
+    val fiber: String,
 )
 
 data class GeminiExecutionResult(
     val items: List<NutritionItem>,
-    val usedPaidTier: Boolean
+    val usedPaidTier: Boolean,
 )
+
+class NutritionViewModel(application: Application) : AndroidViewModel(application) {
+    private val prefs = application.getSharedPreferences("gemini_prefs", Context.MODE_PRIVATE)
+
+    var freeApiKey by mutableStateOf(
+        prefs.getString("free_api_key", null) ?: prefs.getString("api_key", "") ?: ""
+    )
+        private set
+
+    var paidApiKey by mutableStateOf(
+        prefs.getString("paid_api_key", "") ?: ""
+    )
+        private set
+
+    var tryFreeTierFirst by mutableStateOf(
+        prefs.getBoolean("try_free_tier_first", true)
+    )
+        private set
+
+    var promptText by mutableStateOf("")
+    val selectedImages = mutableStateListOf<Uri>()
+
+    var tempCameraUriString by mutableStateOf<String?>(null)
+
+    var selectedDate by mutableStateOf<LocalDate>(LocalDate.now())
+    var selectedTime by mutableStateOf<LocalTime>(LocalTime.now())
+    var selectedMeal by mutableStateOf(MealSelection.AUTO)
+
+    val reviewItems = mutableStateListOf<NutritionItem>()
+
+    var isAnalyzing by mutableStateOf(value = false)
+        private set
+
+    var isSubmitting by mutableStateOf(value = false)
+        private set
+
+    var statusMessage by mutableStateOf<String?>(null)
+
+    fun updateFreeApiKey(key: String) {
+        freeApiKey = key
+        prefs.edit { putString("free_api_key", key) }
+    }
+
+    fun updatePaidApiKey(key: String) {
+        paidApiKey = key
+        prefs.edit { putString("paid_api_key", key) }
+    }
+
+    fun updateTryFreeTierFirst(tryFree: Boolean) {
+        tryFreeTierFirst = tryFree
+        prefs.edit { putBoolean("try_free_tier_first", tryFree) }
+    }
+
+    fun addImage(uri: Uri) {
+        if (!selectedImages.contains(uri)) {
+            selectedImages.add(uri)
+        }
+    }
+
+    fun removeImage(uri: Uri) {
+        selectedImages.remove(uri)
+    }
+
+    fun updateReviewItem(index: Int, item: NutritionItem) {
+        if (index in reviewItems.indices) {
+            reviewItems[index] = item
+        }
+    }
+
+    fun deleteReviewItem(index: Int) {
+        if (index in reviewItems.indices) {
+            reviewItems.removeAt(index)
+        }
+    }
+
+    fun clearReviewItems() {
+        reviewItems.clear()
+    }
+
+    fun analyzeWithGemini() {
+        if (freeApiKey.isBlank() && paidApiKey.isBlank()) {
+            statusMessage = "Enter at least one Gemini API key"
+            return
+        }
+        if (selectedImages.isEmpty() && promptText.isBlank()) {
+            statusMessage = "Attach an image or type a food description"
+            return
+        }
+
+        viewModelScope.launch {
+            isAnalyzing = true
+            statusMessage = if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
+                "Analyzing with Gemini (trying Free tier)..."
+            } else {
+                "Analyzing with Gemini (using Paid tier)..."
+            }
+            try {
+                val executionResult = callGeminiWithFailover(
+                    context = getApplication(),
+                    freeKey = freeApiKey.trim(),
+                    paidKey = paidApiKey.trim(),
+                    tryFreeFirst = tryFreeTierFirst,
+                    prompt = promptText,
+                    images = selectedImages.toList(),
+                ) { update -> statusMessage = update }
+
+                reviewItems.clear()
+                reviewItems.addAll(executionResult.items)
+
+                statusMessage = if (executionResult.usedPaidTier) {
+                    if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
+                        "Free tier unavailable. Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
+                    } else {
+                        "Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
+                    }
+                } else {
+                    "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier!"
+                }
+            } catch (e: Exception) {
+                statusMessage = "Error: ${e.localizedMessage}"
+            } finally {
+                isAnalyzing = false
+            }
+        }
+    }
+
+    fun confirmAndLogToHealthConnect(
+        healthConnectClient: HealthConnectClient?,
+        nutritionPermissions: Set<String>,
+        onRequestPermissions: () -> Unit
+    ) {
+        viewModelScope.launch {
+            isSubmitting = true
+
+            if (healthConnectClient != null) {
+                val granted = healthConnectClient.permissionController.getGrantedPermissions()
+                if (!granted.containsAll(nutritionPermissions)) {
+                    onRequestPermissions()
+                    isSubmitting = false
+                    return@launch
+                }
+            }
+
+            try {
+                val totalCal = reviewItems.sumOf { it.calories.toDoubleOrNull() ?: 0.0 }
+                val totalP = reviewItems.sumOf { it.protein.toDoubleOrNull() ?: 0.0 }
+                val totalC = reviewItems.sumOf { it.carbs.toDoubleOrNull() ?: 0.0 }
+                val totalF = reviewItems.sumOf { it.fat.toDoubleOrNull() ?: 0.0 }
+
+                val records = reviewItems.map { itm ->
+                    val formattedName = if (itm.quantity.isNotBlank() && itm.unit.isNotBlank()) {
+                        "${itm.name} (${itm.quantity} ${itm.unit})"
+                    } else {
+                        itm.name
+                    }
+
+                    buildNutritionRecord(
+                        foodName = formattedName,
+                        calories = itm.calories.toDoubleOrNull() ?: 0.0,
+                        protein = itm.protein.toDoubleOrNull() ?: 0.0,
+                        carbs = itm.carbs.toDoubleOrNull() ?: 0.0,
+                        fat = itm.fat.toDoubleOrNull() ?: 0.0,
+                        fiber = itm.fiber.toDoubleOrNull() ?: 0.0,
+                        date = selectedDate,
+                        time = selectedTime,
+                        mealSelection = selectedMeal
+                    )
+                }
+
+                if (healthConnectClient != null) {
+                    healthConnectClient.insertRecords(records)
+                    statusMessage = "Logged ${records.size} item(s) to Google Health!\nTotal: ${formatNumber(totalCal)} kcal (P:${formatNumber(totalP)}g, C:${formatNumber(totalC)}g, F:${formatNumber(totalF)}g)"
+
+                    selectedImages.clear()
+                    promptText = ""
+                    reviewItems.clear()
+                } else {
+                    statusMessage = "Calculated (Health Connect unavailable):\nTotal: ${formatNumber(totalCal)} kcal across ${records.size} item(s)"
+                }
+            } catch (e: Exception) {
+                statusMessage = "Error: ${e.localizedMessage}"
+            } finally {
+                isSubmitting = false
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NutritionLoggerScreen() {
+fun NutritionLoggerScreen(
+    viewModel: NutritionViewModel = viewModel()
+) {
     val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
-
-    val prefs = remember { context.getSharedPreferences("gemini_prefs", Context.MODE_PRIVATE) }
-    var freeApiKey by remember {
-        mutableStateOf(prefs.getString("free_api_key", null) ?: prefs.getString("api_key", "") ?: "")
-    }
-    var paidApiKey by remember {
-        mutableStateOf(prefs.getString("paid_api_key", "") ?: "")
-    }
-    var tryFreeTierFirst by remember {
-        mutableStateOf(prefs.getBoolean("try_free_tier_first", true))
-    }
-
-    var promptText by remember { mutableStateOf("") }
-    val selectedImages = remember { mutableStateListOf<Uri>() }
-
-    var tempCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
-
-    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
-    var selectedTime by remember { mutableStateOf(LocalTime.now()) }
-    var selectedMeal by remember { mutableStateOf(MealSelection.AUTO) }
-
-    // Multi-item review list
-    val reviewItems = remember { mutableStateListOf<NutritionItem>() }
-
-    var isAnalyzing by remember { mutableStateOf(false) }
-    var isSubmitting by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
 
     val isHealthConnectAvailable = remember {
         HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE
@@ -192,11 +356,9 @@ fun NutritionLoggerScreen() {
     val takePhotoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        if (success && tempCameraUriString != null) {
-            val uri = Uri.parse(tempCameraUriString)
-            if (!selectedImages.contains(uri)) {
-                selectedImages.add(uri)
-            }
+        if (success && (viewModel.tempCameraUriString != null)) {
+            val uri = Uri.parse(viewModel.tempCameraUriString)
+            viewModel.addImage(uri)
         }
     }
 
@@ -204,9 +366,7 @@ fun NutritionLoggerScreen() {
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
     ) { uris ->
         uris.forEach { uri ->
-            if (!selectedImages.contains(uri)) {
-                selectedImages.add(uri)
-            }
+            viewModel.addImage(uri)
         }
     }
 
@@ -226,11 +386,8 @@ fun NutritionLoggerScreen() {
 
         // Free API Key (Primary)
         OutlinedTextField(
-            value = freeApiKey,
-            onValueChange = {
-                freeApiKey = it
-                prefs.edit { putString("free_api_key", it) }
-            },
+            value = viewModel.freeApiKey,
+            onValueChange = { viewModel.updateFreeApiKey(it) },
             label = { Text("Free Tier API Key (Primary)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
@@ -240,11 +397,8 @@ fun NutritionLoggerScreen() {
 
         // Paid API Key (Fallback)
         OutlinedTextField(
-            value = paidApiKey,
-            onValueChange = {
-                paidApiKey = it
-                prefs.edit { putString("paid_api_key", it) }
-            },
+            value = viewModel.paidApiKey,
+            onValueChange = { viewModel.updatePaidApiKey(it) },
             label = { Text("Paid Tier API Key (Fallback if 503/Busy)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
@@ -257,15 +411,13 @@ fun NutritionLoggerScreen() {
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable {
-                    tryFreeTierFirst = !tryFreeTierFirst
-                    prefs.edit { putBoolean("try_free_tier_first", tryFreeTierFirst) }
+                    viewModel.updateTryFreeTierFirst(!viewModel.tryFreeTierFirst)
                 }
         ) {
             Checkbox(
-                checked = tryFreeTierFirst,
+                checked = viewModel.tryFreeTierFirst,
                 onCheckedChange = { checked ->
-                    tryFreeTierFirst = checked
-                    prefs.edit { putBoolean("try_free_tier_first", checked) }
+                    viewModel.updateTryFreeTierFirst(checked)
                 }
             )
             Text(
@@ -279,8 +431,8 @@ fun NutritionLoggerScreen() {
 
         // Food Note Input
         OutlinedTextField(
-            value = promptText,
-            onValueChange = { promptText = it },
+            value = viewModel.promptText,
+            onValueChange = { viewModel.promptText = it },
             label = { Text("Food Note / Instructions") },
             placeholder = { Text("e.g., 'Log 25g of this', '3 cooked breasts', 'Ate 2/3 of bowl'") },
             modifier = Modifier.fillMaxWidth(),
@@ -291,7 +443,7 @@ fun NutritionLoggerScreen() {
 
         // Photos Section
         Text(
-            text = "Attached Photos (${selectedImages.size})",
+            text = "Attached Photos (${viewModel.selectedImages.size})",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onBackground
         )
@@ -308,7 +460,7 @@ fun NutritionLoggerScreen() {
             OutlinedButton(
                 onClick = {
                     val uri = createTempImageUri(context)
-                    tempCameraUriString = uri.toString()
+                    viewModel.tempCameraUriString = uri.toString()
                     takePhotoLauncher.launch(uri)
                 },
                 modifier = Modifier.size(90.dp),
@@ -347,7 +499,7 @@ fun NutritionLoggerScreen() {
             }
 
             // Thumbnails
-            selectedImages.forEach { uri ->
+            viewModel.selectedImages.forEach { uri ->
                 Box(modifier = Modifier.size(90.dp)) {
                     Image(
                         painter = rememberAsyncImagePainter(uri),
@@ -358,7 +510,7 @@ fun NutritionLoggerScreen() {
                         contentScale = ContentScale.Crop
                     )
                     IconButton(
-                        onClick = { selectedImages.remove(uri) },
+                        onClick = { viewModel.removeImage(uri) },
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .size(24.dp)
@@ -389,8 +541,8 @@ fun NutritionLoggerScreen() {
         ) {
             MealSelection.entries.forEach { meal ->
                 FilterChip(
-                    selected = selectedMeal == meal,
-                    onClick = { selectedMeal = meal },
+                    selected = viewModel.selectedMeal == meal,
+                    onClick = { viewModel.selectedMeal = meal },
                     label = { Text(meal.label) }
                 )
             }
@@ -412,26 +564,26 @@ fun NutritionLoggerScreen() {
                 onClick = {
                     DatePickerDialog(
                         context,
-                        { _, y, m, d -> selectedDate = LocalDate.of(y, m + 1, d) },
-                        selectedDate.year,
-                        selectedDate.monthValue - 1,
-                        selectedDate.dayOfMonth
+                        { _, y, m, d -> viewModel.selectedDate = LocalDate.of(y, m + 1, d) },
+                        viewModel.selectedDate.year,
+                        viewModel.selectedDate.monthValue - 1,
+                        viewModel.selectedDate.dayOfMonth
                     ).show()
                 },
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(Icons.Default.DateRange, contentDescription = null)
                 Spacer(modifier = Modifier.width(4.dp))
-                Text(selectedDate.format(DateTimeFormatter.ofPattern("MMM d")))
+                Text(viewModel.selectedDate.format(DateTimeFormatter.ofPattern("MMM d")))
             }
 
             OutlinedButton(
                 onClick = {
                     TimePickerDialog(
                         context,
-                        { _, h, m -> selectedTime = LocalTime.of(h, m) },
-                        selectedTime.hour,
-                        selectedTime.minute,
+                        { _, h, m -> viewModel.selectedTime = LocalTime.of(h, m) },
+                        viewModel.selectedTime.hour,
+                        viewModel.selectedTime.minute,
                         false
                     ).show()
                 },
@@ -439,7 +591,7 @@ fun NutritionLoggerScreen() {
             ) {
                 Icon(Icons.Default.Schedule, contentDescription = null)
                 Spacer(modifier = Modifier.width(4.dp))
-                Text(selectedTime.format(DateTimeFormatter.ofPattern("h:mm a")))
+                Text(viewModel.selectedTime.format(DateTimeFormatter.ofPattern("h:mm a")))
             }
         }
 
@@ -447,75 +599,29 @@ fun NutritionLoggerScreen() {
 
         // Primary Action: Analyze / Re-analyze
         Button(
-            onClick = {
-                if (freeApiKey.isBlank() && paidApiKey.isBlank()) {
-                    Toast.makeText(context, "Enter at least one Gemini API key", Toast.LENGTH_SHORT).show()
-                    return@Button
-                }
-                if (selectedImages.isEmpty() && promptText.isBlank()) {
-                    Toast.makeText(context, "Attach an image or type a food description", Toast.LENGTH_SHORT).show()
-                    return@Button
-                }
-
-                coroutineScope.launch {
-                    isAnalyzing = true
-                    statusMessage = if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
-                        "Analyzing with Gemini (trying Free tier)..."
-                    } else {
-                        "Analyzing with Gemini (using Paid tier)..."
-                    }
-                    try {
-                        val executionResult = callGeminiWithFailover(
-                            context = context,
-                            freeKey = freeApiKey.trim(),
-                            paidKey = paidApiKey.trim(),
-                            tryFreeFirst = tryFreeTierFirst,
-                            prompt = promptText,
-                            images = selectedImages,
-                            onStatusUpdate = { update -> statusMessage = update }
-                        )
-
-                        reviewItems.clear()
-                        reviewItems.addAll(executionResult.items)
-
-                        statusMessage = if (executionResult.usedPaidTier) {
-                            if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
-                                "Free tier unavailable. Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
-                            } else {
-                                "Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
-                            }
-                        } else {
-                            "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier!"
-                        }
-                    } catch (e: Exception) {
-                        statusMessage = "Error: ${e.localizedMessage}"
-                    } finally {
-                        isAnalyzing = false
-                    }
-                }
-            },
+            onClick = { viewModel.analyzeWithGemini() },
             modifier = Modifier.fillMaxWidth(),
-            enabled = !isAnalyzing && !isSubmitting
+            enabled = !viewModel.isAnalyzing && !viewModel.isSubmitting
         ) {
-            if (isAnalyzing) {
+            if (viewModel.isAnalyzing) {
                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Analyzing...")
             } else {
-                Icon(if (reviewItems.isNotEmpty()) Icons.Default.Refresh else Icons.Default.Edit, contentDescription = null)
+                Icon(if (viewModel.reviewItems.isNotEmpty()) Icons.Default.Refresh else Icons.Default.Edit, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(if (reviewItems.isNotEmpty()) "Re-analyze with Gemini" else "Analyze with Gemini")
+                Text(if (viewModel.reviewItems.isNotEmpty()) "Re-analyze with Gemini" else "Analyze with Gemini")
             }
         }
 
         // Multi-Item Review & Edit Section
-        if (reviewItems.isNotEmpty()) {
+        if (viewModel.reviewItems.isNotEmpty()) {
             Spacer(modifier = Modifier.height(20.dp))
 
-            val totalCal = reviewItems.sumOf { it.calories.toDoubleOrNull() ?: 0.0 }
-            val totalP = reviewItems.sumOf { it.protein.toDoubleOrNull() ?: 0.0 }
-            val totalC = reviewItems.sumOf { it.carbs.toDoubleOrNull() ?: 0.0 }
-            val totalF = reviewItems.sumOf { it.fat.toDoubleOrNull() ?: 0.0 }
+            val totalCal = viewModel.reviewItems.sumOf { it.calories.toDoubleOrNull() ?: 0.0 }
+            val totalP = viewModel.reviewItems.sumOf { it.protein.toDoubleOrNull() ?: 0.0 }
+            val totalC = viewModel.reviewItems.sumOf { it.carbs.toDoubleOrNull() ?: 0.0 }
+            val totalF = viewModel.reviewItems.sumOf { it.fat.toDoubleOrNull() ?: 0.0 }
 
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -523,7 +629,7 @@ fun NutritionLoggerScreen() {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        "Review & Edit Items (${reviewItems.size})",
+                        "Review & Edit Items (${viewModel.reviewItems.size})",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -535,7 +641,7 @@ fun NutritionLoggerScreen() {
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    reviewItems.forEachIndexed { index, item ->
+                    viewModel.reviewItems.forEachIndexed { index, item ->
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             modifier = Modifier
@@ -549,14 +655,14 @@ fun NutritionLoggerScreen() {
                                 ) {
                                     OutlinedTextField(
                                         value = item.name,
-                                        onValueChange = { reviewItems[index] = item.copy(name = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(name = it)) },
                                         label = { Text("Food Name") },
                                         modifier = Modifier.weight(1f),
                                         singleLine = true
                                     )
 
-                                    if (reviewItems.size > 1) {
-                                        IconButton(onClick = { reviewItems.removeAt(index) }) {
+                                    if (viewModel.reviewItems.size > 1) {
+                                        IconButton(onClick = { viewModel.deleteReviewItem(index) }) {
                                             Icon(
                                                 Icons.Default.DeleteOutline,
                                                 contentDescription = "Delete Item",
@@ -574,7 +680,7 @@ fun NutritionLoggerScreen() {
                                 ) {
                                     OutlinedTextField(
                                         value = item.quantity,
-                                        onValueChange = { reviewItems[index] = item.copy(quantity = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(quantity = it)) },
                                         label = { Text("Qty") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -583,7 +689,7 @@ fun NutritionLoggerScreen() {
 
                                     OutlinedTextField(
                                         value = item.unit,
-                                        onValueChange = { reviewItems[index] = item.copy(unit = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(unit = it)) },
                                         label = { Text("Unit") },
                                         modifier = Modifier.weight(1.2f),
                                         singleLine = true
@@ -591,7 +697,7 @@ fun NutritionLoggerScreen() {
 
                                     OutlinedTextField(
                                         value = item.calories,
-                                        onValueChange = { reviewItems[index] = item.copy(calories = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(calories = it)) },
                                         label = { Text("kcal") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -607,7 +713,7 @@ fun NutritionLoggerScreen() {
                                 ) {
                                     OutlinedTextField(
                                         value = item.protein,
-                                        onValueChange = { reviewItems[index] = item.copy(protein = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(protein = it)) },
                                         label = { Text("P (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -616,7 +722,7 @@ fun NutritionLoggerScreen() {
 
                                     OutlinedTextField(
                                         value = item.carbs,
-                                        onValueChange = { reviewItems[index] = item.copy(carbs = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(carbs = it)) },
                                         label = { Text("C (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -625,7 +731,7 @@ fun NutritionLoggerScreen() {
 
                                     OutlinedTextField(
                                         value = item.fat,
-                                        onValueChange = { reviewItems[index] = item.copy(fat = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(fat = it)) },
                                         label = { Text("F (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -634,7 +740,7 @@ fun NutritionLoggerScreen() {
 
                                     OutlinedTextField(
                                         value = item.fiber,
-                                        onValueChange = { reviewItems[index] = item.copy(fiber = it) },
+                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(fiber = it)) },
                                         label = { Text("Fib (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -649,60 +755,16 @@ fun NutritionLoggerScreen() {
 
                     Button(
                         onClick = {
-                            coroutineScope.launch {
-                                isSubmitting = true
-
-                                if (healthConnectClient != null) {
-                                    val granted = healthConnectClient.permissionController.getGrantedPermissions()
-                                    if (!granted.containsAll(nutritionPermissions)) {
-                                        requestPermissionsLauncher.launch(nutritionPermissions)
-                                        isSubmitting = false
-                                        return@launch
-                                    }
-                                }
-
-                                try {
-                                    val records = reviewItems.map { itm ->
-                                        val formattedName = if (itm.quantity.isNotBlank() && itm.unit.isNotBlank()) {
-                                            "${itm.name} (${itm.quantity} ${itm.unit})"
-                                        } else {
-                                            itm.name
-                                        }
-
-                                        buildNutritionRecord(
-                                            foodName = formattedName,
-                                            calories = itm.calories.toDoubleOrNull() ?: 0.0,
-                                            protein = itm.protein.toDoubleOrNull() ?: 0.0,
-                                            carbs = itm.carbs.toDoubleOrNull() ?: 0.0,
-                                            fat = itm.fat.toDoubleOrNull() ?: 0.0,
-                                            fiber = itm.fiber.toDoubleOrNull() ?: 0.0,
-                                            date = selectedDate,
-                                            time = selectedTime,
-                                            mealSelection = selectedMeal
-                                        )
-                                    }
-
-                                    if (healthConnectClient != null) {
-                                        healthConnectClient.insertRecords(records)
-                                        statusMessage = "Logged ${records.size} item(s) to Google Health!\nTotal: ${formatNumber(totalCal)} kcal (P:${formatNumber(totalP)}g, C:${formatNumber(totalC)}g, F:${formatNumber(totalF)}g)"
-
-                                        selectedImages.clear()
-                                        promptText = ""
-                                        reviewItems.clear()
-                                    } else {
-                                        statusMessage = "Calculated (Health Connect unavailable):\nTotal: ${formatNumber(totalCal)} kcal across ${records.size} item(s)"
-                                    }
-                                } catch (e: Exception) {
-                                    statusMessage = "Error: ${e.localizedMessage}"
-                                } finally {
-                                    isSubmitting = false
-                                }
-                            }
+                            viewModel.confirmAndLogToHealthConnect(
+                                healthConnectClient = healthConnectClient,
+                                nutritionPermissions = nutritionPermissions,
+                                onRequestPermissions = { requestPermissionsLauncher.launch(nutritionPermissions) }
+                            )
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !isSubmitting
+                        enabled = !viewModel.isSubmitting
                     ) {
-                        if (isSubmitting) {
+                        if (viewModel.isSubmitting) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Saving...")
@@ -716,7 +778,7 @@ fun NutritionLoggerScreen() {
                     Spacer(modifier = Modifier.height(8.dp))
 
                     OutlinedButton(
-                        onClick = { reviewItems.clear() },
+                        onClick = { viewModel.clearReviewItems() },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Discard Estimate")
@@ -728,7 +790,7 @@ fun NutritionLoggerScreen() {
         Spacer(modifier = Modifier.height(16.dp))
 
         // Status Card
-        statusMessage?.let { msg ->
+        viewModel.statusMessage?.let { msg ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 modifier = Modifier.fillMaxWidth()
@@ -746,7 +808,7 @@ fun NutritionLoggerScreen() {
 
 // Helpers
 fun formatNumber(value: Double): String {
-    return if (value % 1.0 == 0.0) {
+    return if ((value % 1.0 == 0.0)) {
         value.toInt().toString()
     } else {
         String.format(java.util.Locale.US, "%.1f", value)
