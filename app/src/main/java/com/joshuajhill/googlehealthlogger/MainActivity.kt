@@ -5,6 +5,7 @@ import android.app.Application
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -28,11 +29,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PostAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.*
@@ -47,12 +54,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.MealType
 import androidx.health.connect.client.records.NutritionRecord
+import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.units.Energy
 import androidx.health.connect.client.units.Mass
 import androidx.lifecycle.AndroidViewModel
@@ -70,11 +79,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
@@ -123,6 +134,7 @@ enum class MealSelection(val label: String, val healthConnectType: Int) {
 }
 
 data class NutritionItem(
+    val recordId: String? = null,
     val name: String,
     val quantity: String,
     val unit: String,
@@ -137,6 +149,106 @@ data class GeminiExecutionResult(
     val items: List<NutritionItem>,
     val usedPaidTier: Boolean,
 )
+
+data class QueryHistoryItem(
+    val id: String = UUID.randomUUID().toString(),
+    val promptText: String,
+    val imageUris: List<String>,
+    val timestamp: Long = System.currentTimeMillis(),
+    val loggedRecordIds: List<String> = emptyList(),
+    val items: List<NutritionItem> = emptyList(),
+)
+
+fun saveHistory(history: List<QueryHistoryItem>, prefs: SharedPreferences) {
+    val array = JSONArray()
+    for (item in history) {
+        val obj = JSONObject().apply {
+            put("id", item.id)
+            put("promptText", item.promptText)
+            put("timestamp", item.timestamp)
+
+            val urisArr = JSONArray()
+            item.imageUris.forEach { urisArr.put(it) }
+            put("imageUris", urisArr)
+
+            val recIdsArr = JSONArray()
+            item.loggedRecordIds.forEach { recIdsArr.put(it) }
+            put("loggedRecordIds", recIdsArr)
+
+            val itemsArr = JSONArray()
+            item.items.forEach { nut ->
+                val nutObj = JSONObject().apply {
+                    put("recordId", nut.recordId ?: "")
+                    put("name", nut.name)
+                    put("quantity", nut.quantity)
+                    put("unit", nut.unit)
+                    put("calories", nut.calories)
+                    put("protein", nut.protein)
+                    put("carbs", nut.carbs)
+                    put("fat", nut.fat)
+                    put("fiber", nut.fiber)
+                }
+                itemsArr.put(nutObj)
+            }
+            put("items", itemsArr)
+        }
+        array.put(obj)
+    }
+    prefs.edit { putString("query_history_v2", array.toString()) }
+}
+
+fun loadHistory(prefs: SharedPreferences): List<QueryHistoryItem> {
+    val jsonStr = prefs.getString("query_history_v2", null)
+        ?: prefs.getString("query_history_v1", null)
+        ?: return emptyList()
+    val list = mutableListOf<QueryHistoryItem>()
+    try {
+        val array = JSONArray(jsonStr)
+        for (i in 0 until array.length()) {
+            val obj = array.getJSONObject(i)
+            val id = obj.optString("id", UUID.randomUUID().toString())
+            val prompt = obj.optString("promptText", "")
+            val ts = obj.optLong("timestamp", System.currentTimeMillis())
+
+            val urisArr = obj.optJSONArray("imageUris") ?: JSONArray()
+            val uris = mutableListOf<String>()
+            for (j in 0 until urisArr.length()) {
+                uris.add(urisArr.getString(j))
+            }
+
+            val recIdsArr = obj.optJSONArray("loggedRecordIds") ?: JSONArray()
+            val recIds = mutableListOf<String>()
+            for (j in 0 until recIdsArr.length()) {
+                recIds.add(recIdsArr.getString(j))
+            }
+
+            val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+            val itemsList = mutableListOf<NutritionItem>()
+            for (j in 0 until itemsArr.length()) {
+                val nutObj = itemsArr.getJSONObject(j)
+                val recId = nutObj.optString("recordId", "").ifBlank { null }
+                itemsList.add(
+                    NutritionItem(
+                        recordId = recId,
+                        name = nutObj.optString("name", ""),
+                        quantity = nutObj.optString("quantity", "1"),
+                        unit = nutObj.optString("unit", "serving"),
+                        calories = nutObj.optString("calories", "0"),
+                        protein = nutObj.optString("protein", "0"),
+                        carbs = nutObj.optString("carbs", "0"),
+                        fat = nutObj.optString("fat", "0"),
+                        fiber = nutObj.optString("fiber", "0")
+                    )
+                )
+            }
+
+            list.add(QueryHistoryItem(id, prompt, uris, ts, recIds, itemsList))
+        }
+    } catch (e: Exception) {
+        e.printStackTrace()
+    }
+    return list
+}
 
 class NutritionViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("gemini_prefs", Context.MODE_PRIVATE)
@@ -166,6 +278,12 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     var selectedMeal by mutableStateOf(MealSelection.AUTO)
 
     val reviewItems = mutableStateListOf<NutritionItem>()
+
+    val queryHistory = mutableStateListOf<QueryHistoryItem>().apply {
+        addAll(loadHistory(prefs))
+    }
+
+    var activeHistoryId by mutableStateOf<String?>(null)
 
     var isAnalyzing by mutableStateOf(value = false)
         private set
@@ -200,6 +318,57 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
         selectedImages.remove(uri)
     }
 
+    fun setToNow() {
+        selectedDate = LocalDate.now()
+        selectedTime = LocalTime.now()
+    }
+
+    fun selectHistoryItem(item: QueryHistoryItem) {
+        activeHistoryId = item.id
+        promptText = item.promptText
+        selectedImages.clear()
+        item.imageUris.forEach { uriStr ->
+            try {
+                selectedImages.add(uriStr.toUri())
+            } catch (_: Exception) {}
+        }
+        reviewItems.clear()
+        reviewItems.addAll(item.items)
+        statusMessage = if (item.loggedRecordIds.isNotEmpty()) {
+            "Loaded entry from history (Logged in Google Health)"
+        } else {
+            "Loaded query from history"
+        }
+    }
+
+    fun deleteHistoryItem(
+        healthConnectClient: HealthConnectClient?,
+        item: QueryHistoryItem
+    ) {
+        viewModelScope.launch {
+            if (item.loggedRecordIds.isNotEmpty()) {
+                try {
+                    healthConnectClient?.deleteRecords(
+                        recordType = NutritionRecord::class,
+                        recordIdsList = item.loggedRecordIds,
+                        clientRecordIdsList = emptyList()
+                    )
+                } catch (_: Exception) {}
+            }
+            queryHistory.removeAll { it.id == item.id }
+            if (activeHistoryId == item.id) {
+                activeHistoryId = null
+            }
+            saveHistory(queryHistory.toList(), prefs)
+            statusMessage = "Deleted entry"
+        }
+    }
+
+    fun clearHistory() {
+        queryHistory.clear()
+        saveHistory(emptyList(), prefs)
+    }
+
     fun updateReviewItem(index: Int, item: NutritionItem) {
         if (index in reviewItems.indices) {
             reviewItems[index] = item
@@ -214,6 +383,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearReviewItems() {
         reviewItems.clear()
+        activeHistoryId = null
     }
 
     fun analyzeWithGemini() {
@@ -233,6 +403,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
             } else {
                 "Analyzing with Gemini (using Paid tier)..."
             }
+
             try {
                 val executionResult = callGeminiWithFailover(
                     context = getApplication(),
@@ -245,6 +416,19 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
 
                 reviewItems.clear()
                 reviewItems.addAll(executionResult.items)
+
+                // Save submission to history (keeping max 50)
+                val historyItem = QueryHistoryItem(
+                    promptText = promptText,
+                    imageUris = selectedImages.map { it.toString() },
+                    items = executionResult.items
+                )
+                activeHistoryId = historyItem.id
+                queryHistory.add(0, historyItem)
+                while (queryHistory.size > 50) {
+                    queryHistory.removeAt(queryHistory.lastIndex)
+                }
+                saveHistory(queryHistory.toList(), prefs)
 
                 statusMessage = if (executionResult.usedPaidTier) {
                     if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
@@ -266,6 +450,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     fun confirmAndLogToHealthConnect(
         healthConnectClient: HealthConnectClient?,
         nutritionPermissions: Set<String>,
+        forceNewEntry: Boolean = false,
         onRequestPermissions: () -> Unit
     ) {
         viewModelScope.launch {
@@ -286,35 +471,100 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                 val totalC = reviewItems.sumOf { it.carbs.toDoubleOrNull() ?: 0.0 }
                 val totalF = reviewItems.sumOf { it.fat.toDoubleOrNull() ?: 0.0 }
 
-                val records = reviewItems.map { itm ->
-                    val formattedName = if (itm.quantity.isNotBlank() && itm.unit.isNotBlank()) {
-                        "${itm.name} (${itm.quantity} ${itm.unit})"
-                    } else {
-                        itm.name
-                    }
-
-                    buildNutritionRecord(
-                        foodName = formattedName,
-                        calories = itm.calories.toDoubleOrNull() ?: 0.0,
-                        protein = itm.protein.toDoubleOrNull() ?: 0.0,
-                        carbs = itm.carbs.toDoubleOrNull() ?: 0.0,
-                        fat = itm.fat.toDoubleOrNull() ?: 0.0,
-                        fiber = itm.fiber.toDoubleOrNull() ?: 0.0,
-                        date = selectedDate,
-                        time = selectedTime,
-                        mealSelection = selectedMeal
-                    )
+                if (forceNewEntry) {
+                    activeHistoryId = null
                 }
 
                 if (healthConnectClient != null) {
-                    healthConnectClient.insertRecords(records)
-                    statusMessage = "Logged ${records.size} item(s) to Google Health!\nTotal: ${formatNumber(totalCal)} kcal (P:${formatNumber(totalP)}g, C:${formatNumber(totalC)}g, F:${formatNumber(totalF)}g)"
+                    val itemsToUpdate = if (forceNewEntry) emptyList() else reviewItems.filter { !it.recordId.isNullOrBlank() }
+                    val itemsToInsert = if (forceNewEntry) reviewItems.map { it.copy(recordId = null) } else reviewItems.filter { it.recordId.isNullOrBlank() }
 
-                    selectedImages.clear()
-                    promptText = ""
+                    val updatedRecordIds = mutableListOf<String>()
+                    val updatedItems = mutableListOf<NutritionItem>()
+
+                    if (itemsToUpdate.isNotEmpty()) {
+                        val recordsToUpdate = itemsToUpdate.map { itm ->
+                            val formattedName = if (itm.quantity.isNotBlank() && itm.unit.isNotBlank()) {
+                                "${itm.name} (${itm.quantity} ${itm.unit})"
+                            } else {
+                                itm.name
+                            }
+
+                            buildNutritionRecord(
+                                recordId = itm.recordId,
+                                foodName = formattedName,
+                                calories = itm.calories.toDoubleOrNull() ?: 0.0,
+                                protein = itm.protein.toDoubleOrNull() ?: 0.0,
+                                carbs = itm.carbs.toDoubleOrNull() ?: 0.0,
+                                fat = itm.fat.toDoubleOrNull() ?: 0.0,
+                                fiber = itm.fiber.toDoubleOrNull() ?: 0.0,
+                                date = selectedDate,
+                                time = selectedTime,
+                                mealSelection = selectedMeal
+                            )
+                        }
+                        healthConnectClient.updateRecords(recordsToUpdate)
+                        itemsToUpdate.forEach {
+                            updatedItems.add(it)
+                            it.recordId?.let { id -> updatedRecordIds.add(id) }
+                        }
+                    }
+
+                    if (itemsToInsert.isNotEmpty()) {
+                        val recordsToInsert = itemsToInsert.map { itm ->
+                            val formattedName = if (itm.quantity.isNotBlank() && itm.unit.isNotBlank()) {
+                                "${itm.name} (${itm.quantity} ${itm.unit})"
+                            } else {
+                                itm.name
+                            }
+
+                            buildNutritionRecord(
+                                recordId = null,
+                                foodName = formattedName,
+                                calories = itm.calories.toDoubleOrNull() ?: 0.0,
+                                protein = itm.protein.toDoubleOrNull() ?: 0.0,
+                                carbs = itm.carbs.toDoubleOrNull() ?: 0.0,
+                                fat = itm.fat.toDoubleOrNull() ?: 0.0,
+                                fiber = itm.fiber.toDoubleOrNull() ?: 0.0,
+                                date = selectedDate,
+                                time = selectedTime,
+                                mealSelection = selectedMeal
+                            )
+                        }
+                        val response = healthConnectClient.insertRecords(recordsToInsert)
+                        response.recordIdsList.forEachIndexed { idx, newId ->
+                            updatedRecordIds.add(newId)
+                            updatedItems.add(itemsToInsert[idx].copy(recordId = newId))
+                        }
+                    }
+
                     reviewItems.clear()
+                    reviewItems.addAll(updatedItems)
+
+                    if (forceNewEntry) {
+                        val newHist = QueryHistoryItem(
+                            promptText = promptText,
+                            imageUris = selectedImages.map { it.toString() },
+                            loggedRecordIds = updatedRecordIds,
+                            items = updatedItems
+                        )
+                        activeHistoryId = newHist.id
+                        queryHistory.add(0, newHist)
+                        while (queryHistory.size > 50) {
+                            queryHistory.removeAt(queryHistory.lastIndex)
+                        }
+                        saveHistory(queryHistory.toList(), prefs)
+                    } else {
+                        updateHistoryWithLoggedRecords(updatedRecordIds, updatedItems)
+                    }
+
+                    statusMessage = if (forceNewEntry) {
+                        "Logged ${updatedItems.size} item(s) as a NEW entry to Google Health!\nTotal: ${formatNumber(totalCal)} kcal (P:${formatNumber(totalP)}g, C:${formatNumber(totalC)}g, F:${formatNumber(totalF)}g)"
+                    } else {
+                        "Logged/Updated ${updatedItems.size} item(s) in Google Health!\nTotal: ${formatNumber(totalCal)} kcal (P:${formatNumber(totalP)}g, C:${formatNumber(totalC)}g, F:${formatNumber(totalF)}g)"
+                    }
                 } else {
-                    statusMessage = "Calculated (Health Connect unavailable):\nTotal: ${formatNumber(totalCal)} kcal across ${records.size} item(s)"
+                    statusMessage = "Calculated (Health Connect unavailable):\nTotal: ${formatNumber(totalCal)} kcal across ${reviewItems.size} item(s)"
                 }
             } catch (e: Exception) {
                 statusMessage = "Error: ${e.localizedMessage}"
@@ -322,6 +572,83 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                 isSubmitting = false
             }
         }
+    }
+
+    fun deleteFromHealthConnect(
+        healthConnectClient: HealthConnectClient?,
+        historyItem: QueryHistoryItem? = null
+    ) {
+        viewModelScope.launch {
+            isSubmitting = true
+            try {
+                val recordIdsToDelete = historyItem?.loggedRecordIds
+                    ?: reviewItems.mapNotNull { it.recordId }.filter { it.isNotBlank() }
+
+                if (recordIdsToDelete.isEmpty()) {
+                    statusMessage = "No Health Connect records found to delete."
+                    isSubmitting = false
+                    return@launch
+                }
+
+                healthConnectClient?.deleteRecords(
+                    recordType = NutritionRecord::class,
+                    recordIdsList = recordIdsToDelete,
+                    clientRecordIdsList = emptyList()
+                )
+
+                val unloggedReviewItems = reviewItems.map { it.copy(recordId = null) }
+                reviewItems.clear()
+                reviewItems.addAll(unloggedReviewItems)
+
+                val targetId = historyItem?.id ?: activeHistoryId
+                if (targetId != null) {
+                    val idx = queryHistory.indexOfFirst { it.id == targetId }
+                    if (idx != -1) {
+                        val current = queryHistory[idx]
+                        queryHistory[idx] = current.copy(
+                            loggedRecordIds = emptyList(),
+                            items = current.items.map { it.copy(recordId = null) }
+                        )
+                        saveHistory(queryHistory.toList(), prefs)
+                    }
+                }
+
+                statusMessage = "Successfully deleted ${recordIdsToDelete.size} record(s) from Google Health!"
+            } catch (e: Exception) {
+                statusMessage = "Error deleting from Health Connect: ${e.localizedMessage}"
+            } finally {
+                isSubmitting = false
+            }
+        }
+    }
+
+    private fun updateHistoryWithLoggedRecords(
+        recordIds: List<String>,
+        loggedItems: List<NutritionItem>
+    ) {
+        val targetId = activeHistoryId ?: queryHistory.firstOrNull()?.id
+        if (targetId != null) {
+            val idx = queryHistory.indexOfFirst { it.id == targetId }
+            if (idx != -1) {
+                queryHistory[idx] = queryHistory[idx].copy(
+                    loggedRecordIds = recordIds,
+                    items = loggedItems
+                )
+            }
+        } else {
+            val newHist = QueryHistoryItem(
+                promptText = promptText,
+                imageUris = selectedImages.map { it.toString() },
+                loggedRecordIds = recordIds,
+                items = loggedItems
+            )
+            activeHistoryId = newHist.id
+            queryHistory.add(0, newHist)
+        }
+        while (queryHistory.size > 50) {
+            queryHistory.removeAt(queryHistory.lastIndex)
+        }
+        saveHistory(queryHistory.toList(), prefs)
     }
 }
 
@@ -527,6 +854,146 @@ fun NutritionLoggerScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
+        // Query History Section
+        if (viewModel.queryHistory.isNotEmpty()) {
+            var isHistoryExpanded by remember { mutableStateOf(false) }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { isHistoryExpanded = !isHistoryExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.History,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Recent Query History (${viewModel.queryHistory.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(onClick = { isHistoryExpanded = !isHistoryExpanded }) {
+                            Icon(
+                                if (isHistoryExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (isHistoryExpanded) "Collapse History" else "Expand History"
+                            )
+                        }
+                    }
+
+                    if (isHistoryExpanded) {
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = { viewModel.clearHistory() }) {
+                                Text("Clear History", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .heightIn(max = 280.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            viewModel.queryHistory.forEach { historyItem ->
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            viewModel.selectHistoryItem(historyItem)
+                                            isHistoryExpanded = false
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            val noteText = historyItem.promptText.ifBlank { "Photo-only submission" }
+                                            Text(
+                                                text = noteText,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 2,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                if (historyItem.loggedRecordIds.isNotEmpty()) {
+                                                    Text(
+                                                        text = "Logged in Health Connect • ",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                                if (historyItem.imageUris.isNotEmpty()) {
+                                                    Icon(
+                                                        Icons.Default.PhotoCamera,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(14.dp),
+                                                        tint = MaterialTheme.colorScheme.outline
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text(
+                                                        text = "${historyItem.imageUris.size} photo(s) • ",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.outline
+                                                    )
+                                                }
+                                                val formattedTime = DateTimeFormatter.ofPattern("MMM d, h:mm a")
+                                                    .format(
+                                                        LocalDateTime.ofInstant(
+                                                            Instant.ofEpochMilli(historyItem.timestamp),
+                                                            ZoneId.systemDefault()
+                                                        )
+                                                    )
+                                                Text(
+                                                    text = formattedTime,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.outline
+                                                )
+                                            }
+                                        }
+
+                                        IconButton(
+                                            onClick = {
+                                                viewModel.deleteHistoryItem(healthConnectClient, historyItem)
+                                            }
+                                        ) {
+                                            Icon(
+                                                Icons.Default.DeleteOutline,
+                                                contentDescription = "Delete entry",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
         // Meal Selection
         Text(
             text = "Meal (Optional)",
@@ -556,6 +1023,7 @@ fun NutritionLoggerScreen(
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onBackground
         )
+        Spacer(modifier = Modifier.height(8.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -592,6 +1060,15 @@ fun NutritionLoggerScreen(
                 Icon(Icons.Default.Schedule, contentDescription = null)
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(viewModel.selectedTime.format(DateTimeFormatter.ofPattern("h:mm a")))
+            }
+
+            OutlinedButton(
+                onClick = { viewModel.setToNow() },
+                contentPadding = PaddingValues(horizontal = 12.dp)
+            ) {
+                Icon(Icons.Default.Schedule, contentDescription = "Set to Now")
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Now")
             }
         }
 
@@ -753,6 +1230,9 @@ fun NutritionLoggerScreen(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
+                    val isLoggedToHealth = viewModel.reviewItems.any { !it.recordId.isNullOrBlank() }
+                        || viewModel.queryHistory.find { it.id == viewModel.activeHistoryId }?.loggedRecordIds?.isNotEmpty() == true
+
                     Button(
                         onClick = {
                             viewModel.confirmAndLogToHealthConnect(
@@ -769,9 +1249,48 @@ fun NutritionLoggerScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Saving...")
                         } else {
-                            Icon(Icons.Default.Check, contentDescription = null)
+                            Icon(
+                                if (isLoggedToHealth) Icons.Default.CheckCircle else Icons.Default.Check,
+                                contentDescription = null
+                            )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Confirm & Log to Google Health")
+                            Text(if (isLoggedToHealth) "Update in Google Health" else "Confirm & Log to Google Health")
+                        }
+                    }
+
+                    if (isLoggedToHealth) {
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        ElevatedButton(
+                            onClick = {
+                                viewModel.confirmAndLogToHealthConnect(
+                                    healthConnectClient = healthConnectClient,
+                                    nutritionPermissions = nutritionPermissions,
+                                    forceNewEntry = true,
+                                    onRequestPermissions = { requestPermissionsLauncher.launch(nutritionPermissions) }
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !viewModel.isSubmitting
+                        ) {
+                            Icon(Icons.Default.PostAdd, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Log as New Entry to Google Health")
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.deleteFromHealthConnect(healthConnectClient)
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !viewModel.isSubmitting
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Delete Record from Google Health")
                         }
                     }
 
@@ -998,6 +1517,7 @@ fun executeGeminiRequest(
 }
 
 fun buildNutritionRecord(
+    recordId: String? = null,
     foodName: String,
     calories: Double,
     protein: Double,
@@ -1025,6 +1545,12 @@ fun buildNutritionRecord(
         mealSelection.healthConnectType
     }
 
+    val metadata = if (!recordId.isNullOrBlank()) {
+        Metadata.manualEntryWithId(id = recordId)
+    } else {
+        Metadata.manualEntry()
+    }
+
     return NutritionRecord(
         name = foodName.ifBlank { "Logged Food" },
         energy = Energy.kilocalories(calories),
@@ -1036,7 +1562,7 @@ fun buildNutritionRecord(
         endTime = instant,
         startZoneOffset = zoneOffset,
         endZoneOffset = zoneOffset,
-        metadata = androidx.health.connect.client.records.metadata.Metadata.manualEntry(),
+        metadata = metadata,
         mealType = mealTypeInt
     )
 }
