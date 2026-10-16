@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -333,11 +334,27 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (_: Exception) {}
         }
         reviewItems.clear()
-        reviewItems.addAll(item.items)
-        statusMessage = if (item.loggedRecordIds.isNotEmpty()) {
-            "Loaded entry from history (Logged in Google Health)"
+        if (item.items.isNotEmpty()) {
+            reviewItems.addAll(item.items)
         } else {
-            "Loaded query from history"
+            // Fallback for older history entries created before item details were stored
+            reviewItems.add(
+                NutritionItem(
+                    name = item.promptText.ifBlank { "Logged Food" },
+                    quantity = "1",
+                    unit = "portion",
+                    calories = "0",
+                    protein = "0",
+                    carbs = "0",
+                    fat = "0",
+                    fiber = "0"
+                )
+            )
+        }
+        statusMessage = if (item.loggedRecordIds.isNotEmpty()) {
+            "Loaded entry from history (${reviewItems.size} item(s), Logged in Google Health)"
+        } else {
+            "Loaded entry from history (${reviewItems.size} item(s))"
         }
     }
 
@@ -358,6 +375,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
             queryHistory.removeAll { it.id == item.id }
             if (activeHistoryId == item.id) {
                 activeHistoryId = null
+                reviewItems.clear()
             }
             saveHistory(queryHistory.toList(), prefs)
             statusMessage = "Deleted entry"
@@ -372,12 +390,43 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     fun updateReviewItem(index: Int, item: NutritionItem) {
         if (index in reviewItems.indices) {
             reviewItems[index] = item
+            syncActiveHistoryItems()
         }
     }
 
     fun deleteReviewItem(index: Int) {
         if (index in reviewItems.indices) {
             reviewItems.removeAt(index)
+            syncActiveHistoryItems()
+        }
+    }
+
+    fun addReviewItem() {
+        reviewItems.add(
+            NutritionItem(
+                name = "New Item",
+                quantity = "1",
+                unit = "serving",
+                calories = "0",
+                protein = "0",
+                carbs = "0",
+                fat = "0",
+                fiber = "0"
+            )
+        )
+        syncActiveHistoryItems()
+    }
+
+    private fun syncActiveHistoryItems() {
+        val targetId = activeHistoryId ?: return
+        val idx = queryHistory.indexOfFirst { it.id == targetId }
+        if (idx != -1) {
+            queryHistory[idx] = queryHistory[idx].copy(
+                promptText = promptText,
+                imageUris = selectedImages.map { it.toString() },
+                items = reviewItems.toList()
+            )
+            saveHistory(queryHistory.toList(), prefs)
         }
     }
 
@@ -1228,6 +1277,17 @@ fun NutritionLoggerScreen(
                         }
                     }
 
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = { viewModel.addReviewItem() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Add Food Item")
+                    }
+
                     Spacer(modifier = Modifier.height(16.dp))
 
                     val isLoggedToHealth = viewModel.reviewItems.any { !it.recordId.isNullOrBlank() }
@@ -1457,7 +1517,7 @@ fun executeGeminiRequest(
     }
 
     val request = Request.Builder()
-        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=$apiKey")
+        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon:generateContent?key=$apiKey")
         .post(requestBodyJson.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
