@@ -195,13 +195,14 @@ fun saveHistory(history: List<QueryHistoryItem>, prefs: SharedPreferences) {
         }
         array.put(obj)
     }
-    prefs.edit { putString("query_history_v2", array.toString()) }
+    val jsonStr = array.toString()
+    prefs.edit {
+        putString("query_history_v2", jsonStr)
+        putString("query_history_v1", jsonStr)
+    }
 }
 
-fun loadHistory(prefs: SharedPreferences): List<QueryHistoryItem> {
-    val jsonStr = prefs.getString("query_history_v2", null)
-        ?: prefs.getString("query_history_v1", null)
-        ?: return emptyList()
+fun parseHistoryJson(jsonStr: String): List<QueryHistoryItem> {
     val list = mutableListOf<QueryHistoryItem>()
     try {
         val array = JSONArray(jsonStr)
@@ -249,6 +250,283 @@ fun loadHistory(prefs: SharedPreferences): List<QueryHistoryItem> {
         e.printStackTrace()
     }
     return list
+}
+
+fun loadHistory(prefs: SharedPreferences): List<QueryHistoryItem> {
+    val v2Str = prefs.getString("query_history_v2", null)
+    if (!v2Str.isNullOrBlank()) {
+        val list = parseHistoryJson(v2Str)
+        if (list.isNotEmpty()) return list
+    }
+    val v1Str = prefs.getString("query_history_v1", null)
+    if (!v1Str.isNullOrBlank()) {
+        val list = parseHistoryJson(v1Str)
+        if (list.isNotEmpty()) return list
+    }
+    return emptyList()
+}
+
+fun saveImageToInternalStorage(context: Context, uri: Uri): Uri {
+    if (uri.scheme == "file" && uri.path?.contains("history_photos") == true) {
+        return uri
+    }
+    return try {
+        val inputStream = context.contentResolver.openInputStream(uri) ?: return uri
+        val dir = File(context.filesDir, "history_photos").apply { mkdirs() }
+        val file = File(dir, "img_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.jpg")
+        val outputStream = java.io.FileOutputStream(file)
+        inputStream.use { input ->
+            outputStream.use { output ->
+                input.copyTo(output)
+            }
+        }
+        Uri.fromFile(file)
+    } catch (e: Exception) {
+        e.printStackTrace()
+        uri
+    }
+}
+
+// Helpers
+fun formatNumber(value: Double): String {
+    return if ((value % 1.0 == 0.0)) {
+        value.toInt().toString()
+    } else {
+        String.format(java.util.Locale.US, "%.1f", value)
+    }
+}
+
+fun createTempImageUri(context: Context): Uri {
+    val dir = File(context.cacheDir, "camera_photos").apply { mkdirs() }
+    val file = File.createTempFile("meal_${System.currentTimeMillis()}_", ".jpg", dir)
+    return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+}
+
+fun processAndCompressImage(context: Context, uri: Uri): String {
+    val inputStream = context.contentResolver.openInputStream(uri)
+        ?: throw Exception("Could not open image stream")
+    val originalBitmap = BitmapFactory.decodeStream(inputStream)
+    inputStream.close()
+
+    val maxDimension = 2048
+    val width = originalBitmap.width
+    val height = originalBitmap.height
+
+    val scaledBitmap = if (width > maxDimension || height > maxDimension) {
+        val ratio = width.toFloat() / height.toFloat()
+        val targetWidth = if (ratio > 1f) maxDimension else (maxDimension * ratio).toInt()
+        val targetHeight = if (ratio > 1f) (maxDimension / ratio).toInt() else maxDimension
+        Bitmap.createScaledBitmap(originalBitmap, targetWidth, targetHeight, true)
+    } else {
+        originalBitmap
+    }
+
+    val outputStream = ByteArrayOutputStream()
+    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 88, outputStream)
+    return Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP)
+}
+
+// Network and Failover Logic
+suspend fun callGeminiWithFailover(
+    context: Context,
+    freeKey: String,
+    paidKey: String,
+    tryFreeFirst: Boolean,
+    prompt: String,
+    images: List<Uri>,
+    onStatusUpdate: (String) -> Unit
+): GeminiExecutionResult = withContext(Dispatchers.IO) {
+    val inlineDataList = images.map { uri ->
+        val base64Data = processAndCompressImage(context, uri)
+        JSONObject().apply {
+            put("mime_type", "image/jpeg")
+            put("data", base64Data)
+        }
+    }
+
+    val canTryFree = tryFreeFirst && freeKey.isNotBlank()
+
+    if (canTryFree) {
+        try {
+            val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
+            return@withContext GeminiExecutionResult(items, usedPaidTier = false)
+        } catch (e: Exception) {
+            if (paidKey.isNotBlank()) {
+                withContext(Dispatchers.Main) {
+                    onStatusUpdate("Free Tier unavailable (${e.message}). Retrying with Paid Tier...")
+                }
+                val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
+                return@withContext GeminiExecutionResult(items, usedPaidTier = true)
+            } else {
+                throw e
+            }
+        }
+    } else if (paidKey.isNotBlank()) {
+        val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
+        return@withContext GeminiExecutionResult(items, usedPaidTier = true)
+    } else if (freeKey.isNotBlank()) {
+        val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
+        return@withContext GeminiExecutionResult(items, usedPaidTier = false)
+    } else {
+        throw Exception("No API key provided. Please configure an API key.")
+    }
+}
+
+fun executeGeminiRequest(
+    apiKey: String,
+    prompt: String,
+    inlineDataList: List<JSONObject>
+): List<NutritionItem> {
+    val client = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    val partsArray = JSONArray()
+
+    val systemInstruction = """
+        You are an expert nutrition calculator. Analyze all attached images (nutrition labels, meal plates, ingredients) and the user note.
+        1. If a label is present, prioritize its exact macro numbers and scale them to the portion described or seen. If no label is present, search the internet for nutrition information, and prioritize sources from the manufacturer, store, or restaurant indicated in the user note or in an attached image. For example, foods from Costco should prioritize nutrition information sourced from costco.com if no nutrition label is provided.
+        2. If estimating meals, use plate scale cues and standard cooked food densities.
+        3. Extract the food name, numeric quantity, and unit of measure (e.g., 'g', 'oz', 'servings', 'portion', 'order', 'pieces').
+        4. Return strictly valid JSON. If multiple foods or dishes are mentioned or seen, return a JSON array containing an object for each food item. If a single food is logged, you may return a single object or an array of one item.
+        Format:
+        [
+          {
+            "food_name": "Food name",
+            "quantity": 1.0,
+            "unit": "serving",
+            "calories": 0.0,
+            "protein_g": 0.0,
+            "carbs_g": 0.0,
+            "fat_g": 0.0,
+            "fiber_g": 0.0
+          }
+        ]
+    """.trimIndent()
+
+    partsArray.put(JSONObject().put("text", "$systemInstruction\nUser Note: $prompt"))
+
+    for (inlineData in inlineDataList) {
+        partsArray.put(JSONObject().put("inline_data", inlineData))
+    }
+
+    val requestBodyJson = JSONObject().apply {
+        put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
+        put("generationConfig", JSONObject().apply {
+            put("response_mime_type", "application/json")
+        })
+    }
+
+    val request = Request.Builder()
+        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon:generateContent?key=$apiKey")
+        .post(requestBodyJson.toString().toRequestBody("application/json".toMediaType()))
+        .build()
+
+    val response = client.newCall(request).execute()
+    val responseBody = response.body.string().ifBlank {
+        throw Exception("Empty response from Gemini")
+    }
+
+    if (!response.isSuccessful) {
+        throw Exception("HTTP ${response.code}: $responseBody")
+    }
+
+    val root = JSONObject(responseBody)
+    var textContent = root.getJSONArray("candidates")
+        .getJSONObject(0)
+        .getJSONObject("content")
+        .getJSONArray("parts")
+        .getJSONObject(0)
+        .getString("text")
+        .trim()
+
+    // Strip markdown code fences if present
+    if (textContent.startsWith("```json")) {
+        textContent = textContent.removePrefix("```json").trim()
+    }
+    if (textContent.startsWith("```")) {
+        textContent = textContent.removePrefix("```").trim()
+    }
+    if (textContent.endsWith("```")) {
+        textContent = textContent.removeSuffix("```").trim()
+    }
+
+    val jsonArray = if (textContent.startsWith("[")) {
+        JSONArray(textContent)
+    } else {
+        JSONArray().apply { put(JSONObject(textContent)) }
+    }
+
+    val resultList = mutableListOf<NutritionItem>()
+    for (i in 0 until jsonArray.length()) {
+        val obj = jsonArray.getJSONObject(i)
+        resultList.add(
+            NutritionItem(
+                name = obj.optString("food_name", "Logged Food"),
+                quantity = formatNumber(obj.optDouble("quantity", 1.0)),
+                unit = obj.optString("unit", "serving"),
+                calories = formatNumber(obj.optDouble("calories", 0.0)),
+                protein = formatNumber(obj.optDouble("protein_g", 0.0)),
+                carbs = formatNumber(obj.optDouble("carbs_g", 0.0)),
+                fat = formatNumber(obj.optDouble("fat_g", 0.0)),
+                fiber = formatNumber(obj.optDouble("fiber_g", 0.0))
+            )
+        )
+    }
+
+    return resultList
+}
+
+fun buildNutritionRecord(
+    recordId: String? = null,
+    foodName: String,
+    calories: Double,
+    protein: Double,
+    carbs: Double,
+    fat: Double,
+    fiber: Double,
+    date: LocalDate,
+    time: LocalTime,
+    mealSelection: MealSelection
+): NutritionRecord {
+    val localDateTime = LocalDateTime.of(date, time)
+    val instant = localDateTime.atZone(ZoneId.systemDefault()).toInstant()
+    val zoneOffset = ZoneId.systemDefault().rules.getOffset(instant)
+
+    // Custom meal schedule:
+    // 07:00-13:59 Breakfast | 14:00-18:59 Lunch | 19:00-23:59 Dinner | Else Snack
+    val mealTypeInt = if (mealSelection == MealSelection.AUTO) {
+        when (time.hour) {
+            in 7..13 -> MealType.MEAL_TYPE_BREAKFAST
+            in 14..18 -> MealType.MEAL_TYPE_LUNCH
+            in 19..23 -> MealType.MEAL_TYPE_DINNER
+            else -> MealType.MEAL_TYPE_SNACK
+        }
+    } else {
+        mealSelection.healthConnectType
+    }
+
+    val metadata = if (!recordId.isNullOrBlank()) {
+        Metadata.manualEntryWithId(id = recordId)
+    } else {
+        Metadata.manualEntry()
+    }
+
+    return NutritionRecord(
+        name = foodName.ifBlank { "Logged Food" },
+        energy = Energy.kilocalories(calories),
+        protein = Mass.grams(protein),
+        totalCarbohydrate = Mass.grams(carbs),
+        totalFat = Mass.grams(fat),
+        dietaryFiber = Mass.grams(fiber),
+        startTime = instant.minusSeconds(60),
+        endTime = instant,
+        startZoneOffset = zoneOffset,
+        endZoneOffset = zoneOffset,
+        metadata = metadata,
+        mealType = mealTypeInt
+    )
 }
 
 class NutritionViewModel(application: Application) : AndroidViewModel(application) {
@@ -310,13 +588,27 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun addImage(uri: Uri) {
-        if (!selectedImages.contains(uri)) {
-            selectedImages.add(uri)
+        viewModelScope.launch(Dispatchers.IO) {
+            val persistentUri = saveImageToInternalStorage(getApplication(), uri)
+            withContext(Dispatchers.Main) {
+                if (!selectedImages.contains(persistentUri)) {
+                    selectedImages.add(persistentUri)
+                    syncActiveHistoryItems()
+                }
+            }
         }
     }
 
     fun removeImage(uri: Uri) {
         selectedImages.remove(uri)
+    }
+
+    fun resetToNew() {
+        promptText = ""
+        selectedImages.clear()
+        activeHistoryId = null
+        reviewItems.clear()
+        statusMessage = null
     }
 
     fun setToNow() {
@@ -461,7 +753,8 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                     tryFreeFirst = tryFreeTierFirst,
                     prompt = promptText,
                     images = selectedImages.toList(),
-                ) { update -> statusMessage = update }
+                    onStatusUpdate = { update -> statusMessage = update }
+                )
 
                 reviewItems.clear()
                 reviewItems.addAll(executionResult.items)
@@ -701,7 +994,6 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NutritionLoggerScreen(
     viewModel: NutritionViewModel = viewModel()
@@ -739,7 +1031,7 @@ fun NutritionLoggerScreen(
     }
 
     val pickImagesLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         uris.forEach { uri ->
             viewModel.addImage(uri)
@@ -753,11 +1045,30 @@ fun NutritionLoggerScreen(
             .padding(16.dp)
             .verticalScroll(scrollState)
     ) {
-        Text(
-            text = "Gemini Food & Macro Logger",
-            style = MaterialTheme.typography.headlineSmall,
-            color = MaterialTheme.colorScheme.onBackground
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Gemini Food & Macro Logger",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = { viewModel.resetToNew() },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+            ) {
+                Icon(
+                    Icons.Default.Add,
+                    contentDescription = "New Entry",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("New")
+            }
+        }
         Spacer(modifier = Modifier.height(12.dp))
 
         // Free API Key (Primary)
@@ -878,7 +1189,9 @@ fun NutritionLoggerScreen(
             viewModel.selectedImages.forEach { uri ->
                 Box(modifier = Modifier.size(90.dp)) {
                     Image(
-                        painter = rememberAsyncImagePainter(uri),
+                        painter = rememberAsyncImagePainter(
+                            model = if (uri.scheme == "file") File(uri.path!!) else uri
+                        ),
                         contentDescription = "Selected food photo",
                         modifier = Modifier
                             .fillMaxSize()
@@ -904,45 +1217,52 @@ fun NutritionLoggerScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         // Query History Section
-        if (viewModel.queryHistory.isNotEmpty()) {
-            var isHistoryExpanded by remember { mutableStateOf(false) }
+        var isHistoryExpanded by remember { mutableStateOf(false) }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { isHistoryExpanded = !isHistoryExpanded }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Recent Query History (${viewModel.queryHistory.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            IconButton(onClick = { isHistoryExpanded = !isHistoryExpanded }) {
+                Icon(
+                    if (isHistoryExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (isHistoryExpanded) "Collapse History" else "Expand History"
+                )
+            }
+        }
+
+        if (isHistoryExpanded) {
+            Spacer(modifier = Modifier.height(4.dp))
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { isHistoryExpanded = !isHistoryExpanded },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                Icons.Default.History,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Recent Query History (${viewModel.queryHistory.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        IconButton(onClick = { isHistoryExpanded = !isHistoryExpanded }) {
-                            Icon(
-                                if (isHistoryExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = if (isHistoryExpanded) "Collapse History" else "Expand History"
-                            )
-                        }
-                    }
-
-                    if (isHistoryExpanded) {
-                        Spacer(modifier = Modifier.height(8.dp))
-
+                    if (viewModel.queryHistory.isEmpty()) {
+                        Text(
+                            text = "No saved query history yet.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                    } else {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.End
@@ -1039,9 +1359,9 @@ fun NutritionLoggerScreen(
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(16.dp))
         }
+
+        Spacer(modifier = Modifier.height(16.dp))
 
         // Meal Selection
         Text(
@@ -1383,246 +1703,4 @@ fun NutritionLoggerScreen(
             }
         }
     }
-}
-
-// Helpers
-fun formatNumber(value: Double): String {
-    return if ((value % 1.0 == 0.0)) {
-        value.toInt().toString()
-    } else {
-        String.format(java.util.Locale.US, "%.1f", value)
-    }
-}
-
-fun createTempImageUri(context: Context): Uri {
-    val dir = File(context.cacheDir, "camera_photos").apply { mkdirs() }
-    val file = File.createTempFile("meal_${System.currentTimeMillis()}_", ".jpg", dir)
-    return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-}
-
-fun processAndCompressImage(context: Context, uri: Uri): String {
-    val inputStream = context.contentResolver.openInputStream(uri)
-        ?: throw Exception("Could not open image stream")
-    val originalBitmap = BitmapFactory.decodeStream(inputStream)
-    inputStream.close()
-
-    val maxDimension = 2048
-    val width = originalBitmap.width
-    val height = originalBitmap.height
-
-    val scaledBitmap = if (width > maxDimension || height > maxDimension) {
-        val ratio = width.toFloat() / height.toFloat()
-        val targetWidth = if (ratio > 1f) maxDimension else (maxDimension * ratio).toInt()
-        val targetHeight = if (ratio > 1f) (maxDimension / ratio).toInt() else maxDimension
-        Bitmap.createScaledBitmap(originalBitmap, targetWidth, targetHeight, true)
-    } else {
-        originalBitmap
-    }
-
-    val outputStream = ByteArrayOutputStream()
-    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 88, outputStream)
-    return Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP)
-}
-
-// Network and Failover Logic
-suspend fun callGeminiWithFailover(
-    context: Context,
-    freeKey: String,
-    paidKey: String,
-    tryFreeFirst: Boolean,
-    prompt: String,
-    images: List<Uri>,
-    onStatusUpdate: (String) -> Unit
-): GeminiExecutionResult = withContext(Dispatchers.IO) {
-    val inlineDataList = images.map { uri ->
-        val base64Data = processAndCompressImage(context, uri)
-        JSONObject().apply {
-            put("mime_type", "image/jpeg")
-            put("data", base64Data)
-        }
-    }
-
-    val canTryFree = tryFreeFirst && freeKey.isNotBlank()
-
-    if (canTryFree) {
-        try {
-            val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
-            return@withContext GeminiExecutionResult(items, usedPaidTier = false)
-        } catch (e: Exception) {
-            if (paidKey.isNotBlank()) {
-                withContext(Dispatchers.Main) {
-                    onStatusUpdate("Free Tier unavailable (${e.message}). Retrying with Paid Tier...")
-                }
-                val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
-                return@withContext GeminiExecutionResult(items, usedPaidTier = true)
-            } else {
-                throw e
-            }
-        }
-    } else if (paidKey.isNotBlank()) {
-        val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
-        return@withContext GeminiExecutionResult(items, usedPaidTier = true)
-    } else if (freeKey.isNotBlank()) {
-        val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
-        return@withContext GeminiExecutionResult(items, usedPaidTier = false)
-    } else {
-        throw Exception("No API key provided. Please configure an API key.")
-    }
-}
-
-fun executeGeminiRequest(
-    apiKey: String,
-    prompt: String,
-    inlineDataList: List<JSONObject>
-): List<NutritionItem> {
-    val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
-
-    val partsArray = JSONArray()
-
-    val systemInstruction = """
-        You are an expert nutrition calculator. Analyze all attached images (nutrition labels, meal plates, ingredients) and the user note.
-        1. If a label is present, prioritize its exact macro numbers and scale them to the portion described or seen. If no label is present, search the internet for nutrition information, and prioritize sources from the manufacturer, store, or restaurant indicated in the user note or in an attached image. For example, foods from Costco should prioritize nutrition information sourced from costco.com if no nutrition label is provided.
-        2. If estimating meals, use plate scale cues and standard cooked food densities.
-        3. Extract the food name, numeric quantity, and unit of measure (e.g., 'g', 'oz', 'servings', 'portion', 'order', 'pieces').
-        4. Return strictly valid JSON. If multiple foods or dishes are mentioned or seen, return a JSON array containing an object for each food item. If a single food is logged, you may return a single object or an array of one item.
-        Format:
-        [
-          {
-            "food_name": "Food name",
-            "quantity": 1.0,
-            "unit": "serving",
-            "calories": 0.0,
-            "protein_g": 0.0,
-            "carbs_g": 0.0,
-            "fat_g": 0.0,
-            "fiber_g": 0.0
-          }
-        ]
-    """.trimIndent()
-
-    partsArray.put(JSONObject().put("text", "$systemInstruction\nUser Note: $prompt"))
-
-    for (inlineData in inlineDataList) {
-        partsArray.put(JSONObject().put("inline_data", inlineData))
-    }
-
-    val requestBodyJson = JSONObject().apply {
-        put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
-        put("generationConfig", JSONObject().apply {
-            put("response_mime_type", "application/json")
-        })
-    }
-
-    val request = Request.Builder()
-        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon:generateContent?key=$apiKey")
-        .post(requestBodyJson.toString().toRequestBody("application/json".toMediaType()))
-        .build()
-
-    val response = client.newCall(request).execute()
-    val responseBody = response.body.string().ifBlank {
-        throw Exception("Empty response from Gemini")
-    }
-
-    if (!response.isSuccessful) {
-        throw Exception("HTTP ${response.code}: $responseBody")
-    }
-
-    val root = JSONObject(responseBody)
-    var textContent = root.getJSONArray("candidates")
-        .getJSONObject(0)
-        .getJSONObject("content")
-        .getJSONArray("parts")
-        .getJSONObject(0)
-        .getString("text")
-        .trim()
-
-    // Strip markdown code fences if present
-    if (textContent.startsWith("```json")) {
-        textContent = textContent.removePrefix("```json").trim()
-    }
-    if (textContent.startsWith("```")) {
-        textContent = textContent.removePrefix("```").trim()
-    }
-    if (textContent.endsWith("```")) {
-        textContent = textContent.removeSuffix("```").trim()
-    }
-
-    val jsonArray = if (textContent.startsWith("[")) {
-        JSONArray(textContent)
-    } else {
-        JSONArray().apply { put(JSONObject(textContent)) }
-    }
-
-    val resultList = mutableListOf<NutritionItem>()
-    for (i in 0 until jsonArray.length()) {
-        val obj = jsonArray.getJSONObject(i)
-        resultList.add(
-            NutritionItem(
-                name = obj.optString("food_name", "Logged Food"),
-                quantity = formatNumber(obj.optDouble("quantity", 1.0)),
-                unit = obj.optString("unit", "serving"),
-                calories = formatNumber(obj.optDouble("calories", 0.0)),
-                protein = formatNumber(obj.optDouble("protein_g", 0.0)),
-                carbs = formatNumber(obj.optDouble("carbs_g", 0.0)),
-                fat = formatNumber(obj.optDouble("fat_g", 0.0)),
-                fiber = formatNumber(obj.optDouble("fiber_g", 0.0))
-            )
-        )
-    }
-
-    return resultList
-}
-
-fun buildNutritionRecord(
-    recordId: String? = null,
-    foodName: String,
-    calories: Double,
-    protein: Double,
-    carbs: Double,
-    fat: Double,
-    fiber: Double,
-    date: LocalDate,
-    time: LocalTime,
-    mealSelection: MealSelection
-): NutritionRecord {
-    val localDateTime = LocalDateTime.of(date, time)
-    val instant = localDateTime.atZone(ZoneId.systemDefault()).toInstant()
-    val zoneOffset = ZoneId.systemDefault().rules.getOffset(instant)
-
-    // Custom meal schedule:
-    // 07:00-13:59 Breakfast | 14:00-18:59 Lunch | 19:00-23:59 Dinner | Else Snack
-    val mealTypeInt = if (mealSelection == MealSelection.AUTO) {
-        when (time.hour) {
-            in 7..13 -> MealType.MEAL_TYPE_BREAKFAST
-            in 14..18 -> MealType.MEAL_TYPE_LUNCH
-            in 19..23 -> MealType.MEAL_TYPE_DINNER
-            else -> MealType.MEAL_TYPE_SNACK
-        }
-    } else {
-        mealSelection.healthConnectType
-    }
-
-    val metadata = if (!recordId.isNullOrBlank()) {
-        Metadata.manualEntryWithId(id = recordId)
-    } else {
-        Metadata.manualEntry()
-    }
-
-    return NutritionRecord(
-        name = foodName.ifBlank { "Logged Food" },
-        energy = Energy.kilocalories(calories),
-        protein = Mass.grams(protein),
-        totalCarbohydrate = Mass.grams(carbs),
-        totalFat = Mass.grams(fat),
-        dietaryFiber = Mass.grams(fiber),
-        startTime = instant.minusSeconds(60),
-        endTime = instant,
-        startZoneOffset = zoneOffset,
-        endZoneOffset = zoneOffset,
-        metadata = metadata,
-        mealType = mealTypeInt
-    )
 }
