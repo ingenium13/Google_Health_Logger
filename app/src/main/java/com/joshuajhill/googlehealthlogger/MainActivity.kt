@@ -483,7 +483,7 @@ fun executeGeminiRequest(
     }
 
     val request = Request.Builder()
-        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon:generateContent?key=$apiKey")
+        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=$apiKey")
         .post(requestBodyJson.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
