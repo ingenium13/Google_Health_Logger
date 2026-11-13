@@ -144,6 +144,12 @@ data class NutritionItem(
     val carbs: String,
     val fat: String,
     val fiber: String,
+    val baseQuantity: String = quantity,
+    val baseCalories: String = calories,
+    val baseProtein: String = protein,
+    val baseCarbs: String = carbs,
+    val baseFat: String = fat,
+    val baseFiber: String = fiber,
 )
 
 data class GeminiExecutionResult(
@@ -188,6 +194,12 @@ fun saveHistory(history: List<QueryHistoryItem>, prefs: SharedPreferences) {
                     put("carbs", nut.carbs)
                     put("fat", nut.fat)
                     put("fiber", nut.fiber)
+                    put("baseQuantity", nut.baseQuantity)
+                    put("baseCalories", nut.baseCalories)
+                    put("baseProtein", nut.baseProtein)
+                    put("baseCarbs", nut.baseCarbs)
+                    put("baseFat", nut.baseFat)
+                    put("baseFiber", nut.baseFiber)
                 }
                 itemsArr.put(nutObj)
             }
@@ -229,17 +241,29 @@ fun parseHistoryJson(jsonStr: String): List<QueryHistoryItem> {
             for (j in 0 until itemsArr.length()) {
                 val nutObj = itemsArr.getJSONObject(j)
                 val recId = nutObj.optString("recordId", "").ifBlank { null }
+                val q = nutObj.optString("quantity", "1")
+                val c = nutObj.optString("calories", "0")
+                val p = nutObj.optString("protein", "0")
+                val cb = nutObj.optString("carbs", "0")
+                val f = nutObj.optString("fat", "0")
+                val fib = nutObj.optString("fiber", "0")
                 itemsList.add(
                     NutritionItem(
                         recordId = recId,
                         name = nutObj.optString("name", ""),
-                        quantity = nutObj.optString("quantity", "1"),
+                        quantity = q,
                         unit = nutObj.optString("unit", "serving"),
-                        calories = nutObj.optString("calories", "0"),
-                        protein = nutObj.optString("protein", "0"),
-                        carbs = nutObj.optString("carbs", "0"),
-                        fat = nutObj.optString("fat", "0"),
-                        fiber = nutObj.optString("fiber", "0")
+                        calories = c,
+                        protein = p,
+                        carbs = cb,
+                        fat = f,
+                        fiber = fib,
+                        baseQuantity = nutObj.optString("baseQuantity", q),
+                        baseCalories = nutObj.optString("baseCalories", c),
+                        baseProtein = nutObj.optString("baseProtein", p),
+                        baseCarbs = nutObj.optString("baseCarbs", cb),
+                        baseFat = nutObj.optString("baseFat", f),
+                        baseFiber = nutObj.optString("baseFiber", fib)
                     )
                 )
             }
@@ -284,6 +308,46 @@ fun saveImageToInternalStorage(context: Context, uri: Uri): Uri {
     } catch (e: Exception) {
         e.printStackTrace()
         uri
+    }
+}
+
+fun scaleItemByQuantity(item: NutritionItem, newQuantityStr: String): NutritionItem {
+    val newQ = newQuantityStr.toDoubleOrNull()
+    val baseQ = item.baseQuantity.toDoubleOrNull()
+
+    if (newQ == null || baseQ == null || baseQ == 0.0) {
+        return item.copy(quantity = newQuantityStr)
+    }
+
+    val ratio = newQ / baseQ
+    return item.copy(
+        quantity = newQuantityStr,
+        calories = formatNumber((item.baseCalories.toDoubleOrNull() ?: 0.0) * ratio),
+        protein = formatNumber((item.baseProtein.toDoubleOrNull() ?: 0.0) * ratio),
+        carbs = formatNumber((item.baseCarbs.toDoubleOrNull() ?: 0.0) * ratio),
+        fat = formatNumber((item.baseFat.toDoubleOrNull() ?: 0.0) * ratio),
+        fiber = formatNumber((item.baseFiber.toDoubleOrNull() ?: 0.0) * ratio)
+    )
+}
+
+fun updateItemMacro(item: NutritionItem, field: String, newValueStr: String): NutritionItem {
+    val newMacro = newValueStr.toDoubleOrNull()
+    val currentQ = item.quantity.toDoubleOrNull()
+    val baseQ = item.baseQuantity.toDoubleOrNull()
+
+    val newBaseMacro = if (newMacro != null && currentQ != null && currentQ > 0.0 && baseQ != null) {
+        formatNumber(newMacro * (baseQ / currentQ))
+    } else {
+        newValueStr
+    }
+
+    return when (field) {
+        "calories" -> item.copy(calories = newValueStr, baseCalories = newBaseMacro)
+        "protein" -> item.copy(protein = newValueStr, baseProtein = newBaseMacro)
+        "carbs" -> item.copy(carbs = newValueStr, baseCarbs = newBaseMacro)
+        "fat" -> item.copy(fat = newValueStr, baseFat = newBaseMacro)
+        "fiber" -> item.copy(fiber = newValueStr, baseFiber = newBaseMacro)
+        else -> item
     }
 }
 
@@ -1526,7 +1590,7 @@ fun NutritionLoggerScreen(
                                 ) {
                                     OutlinedTextField(
                                         value = item.quantity,
-                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(quantity = it)) },
+                                        onValueChange = { viewModel.updateReviewItem(index, scaleItemByQuantity(item, it)) },
                                         label = { Text("Qty") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -1543,7 +1607,7 @@ fun NutritionLoggerScreen(
 
                                     OutlinedTextField(
                                         value = item.calories,
-                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(calories = it)) },
+                                        onValueChange = { viewModel.updateReviewItem(index, updateItemMacro(item, "calories", it)) },
                                         label = { Text("kcal") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -1559,7 +1623,7 @@ fun NutritionLoggerScreen(
                                 ) {
                                     OutlinedTextField(
                                         value = item.protein,
-                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(protein = it)) },
+                                        onValueChange = { viewModel.updateReviewItem(index, updateItemMacro(item, "protein", it)) },
                                         label = { Text("P (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -1568,7 +1632,7 @@ fun NutritionLoggerScreen(
 
                                     OutlinedTextField(
                                         value = item.carbs,
-                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(carbs = it)) },
+                                        onValueChange = { viewModel.updateReviewItem(index, updateItemMacro(item, "carbs", it)) },
                                         label = { Text("C (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -1577,7 +1641,7 @@ fun NutritionLoggerScreen(
 
                                     OutlinedTextField(
                                         value = item.fat,
-                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(fat = it)) },
+                                        onValueChange = { viewModel.updateReviewItem(index, updateItemMacro(item, "fat", it)) },
                                         label = { Text("F (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
@@ -1586,7 +1650,7 @@ fun NutritionLoggerScreen(
 
                                     OutlinedTextField(
                                         value = item.fiber,
-                                        onValueChange = { viewModel.updateReviewItem(index, item.copy(fiber = it)) },
+                                        onValueChange = { viewModel.updateReviewItem(index, updateItemMacro(item, "fiber", it)) },
                                         label = { Text("Fib (g)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.weight(1f),
