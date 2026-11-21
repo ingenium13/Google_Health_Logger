@@ -390,6 +390,11 @@ fun processAndCompressImage(context: Context, uri: Uri): String {
     return Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP)
 }
 
+private const val FREE_TIER_GEMINI_API_URL =
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
+private const val PAID_TIER_GEMINI_API_URL =
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
+
 // Network and Failover Logic
 suspend fun callGeminiWithFailover(
     context: Context,
@@ -412,24 +417,24 @@ suspend fun callGeminiWithFailover(
 
     if (canTryFree) {
         try {
-            val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
+            val items = executeGeminiRequest(freeKey, FREE_TIER_GEMINI_API_URL, prompt, inlineDataList)
             return@withContext GeminiExecutionResult(items, usedPaidTier = false)
         } catch (e: Exception) {
             if (paidKey.isNotBlank()) {
                 withContext(Dispatchers.Main) {
                     onStatusUpdate("Free Tier unavailable (${e.message}). Retrying with Paid Tier...")
                 }
-                val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
+                val items = executeGeminiRequest(paidKey, PAID_TIER_GEMINI_API_URL, prompt, inlineDataList)
                 return@withContext GeminiExecutionResult(items, usedPaidTier = true)
             } else {
                 throw e
             }
         }
     } else if (paidKey.isNotBlank()) {
-        val items = executeGeminiRequest(paidKey, prompt, inlineDataList)
+        val items = executeGeminiRequest(paidKey, PAID_TIER_GEMINI_API_URL, prompt, inlineDataList)
         return@withContext GeminiExecutionResult(items, usedPaidTier = true)
     } else if (freeKey.isNotBlank()) {
-        val items = executeGeminiRequest(freeKey, prompt, inlineDataList)
+        val items = executeGeminiRequest(freeKey, FREE_TIER_GEMINI_API_URL, prompt, inlineDataList)
         return@withContext GeminiExecutionResult(items, usedPaidTier = false)
     } else {
         throw Exception("No API key provided. Please configure an API key.")
@@ -438,6 +443,7 @@ suspend fun callGeminiWithFailover(
 
 fun executeGeminiRequest(
     apiKey: String,
+    apiUrl: String,
     prompt: String,
     inlineDataList: List<JSONObject>
 ): List<NutritionItem> {
@@ -483,7 +489,7 @@ fun executeGeminiRequest(
     }
 
     val request = Request.Builder()
-        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=$apiKey")
+        .url("$apiUrl?key=$apiKey")
         .post(requestBodyJson.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
