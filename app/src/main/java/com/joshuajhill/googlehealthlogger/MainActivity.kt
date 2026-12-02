@@ -395,6 +395,21 @@ private const val FREE_TIER_GEMINI_API_URL =
 private const val PAID_TIER_GEMINI_API_URL =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
 
+private const val GEMINI_CONNECT_TIMEOUT_SECONDS = 30L
+private const val GEMINI_WRITE_TIMEOUT_SECONDS = 60L
+private const val GEMINI_READ_TIMEOUT_SECONDS = 300L
+private const val GEMINI_CALL_TIMEOUT_SECONDS = 360L
+
+private val geminiHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(GEMINI_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .writeTimeout(GEMINI_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(GEMINI_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .callTimeout(GEMINI_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
+        .build()
+}
+
 // Network and Failover Logic
 suspend fun callGeminiWithFailover(
     context: Context,
@@ -422,7 +437,7 @@ suspend fun callGeminiWithFailover(
         } catch (e: Exception) {
             if (paidKey.isNotBlank()) {
                 withContext(Dispatchers.Main) {
-                    onStatusUpdate("Free Tier unavailable (${e.message}). Retrying with Paid Tier...")
+                    onStatusUpdate("Free Tier unavailable (${e.message ?: e.javaClass.simpleName}). Retrying with Paid Tier...")
                 }
                 val items = executeGeminiRequest(paidKey, PAID_TIER_GEMINI_API_URL, prompt, inlineDataList)
                 return@withContext GeminiExecutionResult(items, usedPaidTier = true)
@@ -447,11 +462,6 @@ fun executeGeminiRequest(
     prompt: String,
     inlineDataList: List<JSONObject>
 ): List<NutritionItem> {
-    val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
-
     val partsArray = JSONArray()
 
     val systemInstruction = """
@@ -490,16 +500,18 @@ fun executeGeminiRequest(
 
     val request = Request.Builder()
         .url("$apiUrl?key=$apiKey")
+        .addHeader("X-Server-Timeout", GEMINI_READ_TIMEOUT_SECONDS.toString())
         .post(requestBodyJson.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
-    val response = client.newCall(request).execute()
-    val responseBody = response.body.string().ifBlank {
-        throw Exception("Empty response from Gemini")
-    }
-
-    if (!response.isSuccessful) {
-        throw Exception("HTTP ${response.code}: $responseBody")
+    val responseBody = geminiHttpClient.newCall(request).execute().use { response ->
+        val body = response.body.string().ifBlank {
+            throw Exception("Empty response from Gemini")
+        }
+        if (!response.isSuccessful) {
+            throw Exception("HTTP ${response.code}: $body")
+        }
+        body
     }
 
     val root = JSONObject(responseBody)
@@ -852,7 +864,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                     "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier!"
                 }
             } catch (e: Exception) {
-                statusMessage = "Error: ${e.localizedMessage}"
+                statusMessage = "Error: ${e.localizedMessage ?: e.javaClass.simpleName}"
             } finally {
                 isAnalyzing = false
             }
