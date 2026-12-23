@@ -392,7 +392,7 @@ fun processAndCompressImage(context: Context, uri: Uri): String {
 }
 
 private const val FREE_TIER_GEMINI_API_URL =
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-helium:generateContent"
 private const val PAID_TIER_GEMINI_API_URL =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
 

@@ -5,7 +5,7 @@ An Android app built with Jetpack Compose and Material 3 that analyzes meal phot
 ## Features
 
 - **Photo & Text Nutrition Analysis:** Capture photos with your camera, attach multiple images from your gallery, and/or describe portions in text (e.g., `"Log 25g of this"`, `"3 cooked breasts"`, `"Ate 2/3 of bowl"`). Each query runs as a fresh, stateless Gemini request.
-- **Free & Paid Gemini Tier Failover:** Supports separate API keys for the Free Tier (`gemini-4-hydrogen`) and Paid Tier (`gemini-4-neon`). When **Try Free Tier API Key first** is checked, the app attempts the free tier and automatically falls back to the paid tier if the free tier fails or is busy.
+- **Free & Paid Gemini Tier Failover:** Supports separate API keys for the Free Tier (`gemini-4-helium`) and Paid Tier (`gemini-4-neon`). When **Try Free Tier API Key first** is checked, the app attempts the free tier and automatically falls back to the paid tier if the free tier fails or is busy.
 - **Review, Edit & Automatic Portion Scaling:** Inspect and edit multi-item estimates (name, quantity, unit, calories, protein, carbs, fat, fiber). Changing a food item's quantity proportionally scales its macros.
 - **Health Connect Integration:** Log entries to Health Connect, update previously logged entries in place, duplicate them as new entries, or delete logged records directly from the app.
 - **Meal & Timestamp Controls:** Pick any date and time, use the **Now** or **End of day** (previous day at 11:59 PM) presets, and choose a meal type or rely on automatic meal detection:
@@ -31,7 +31,7 @@ To analyze food entries, you need at least one API key from **Google AI Studio**
 5. Copy the generated API key.
 6. Open **Google Health Logger** on your Android device and paste the key into the **Free Tier API Key (Primary)** field.
 
-> **Note on the Free Tier:** Free Tier keys use `gemini-4-hydrogen` with lower rate limits, and Google may use prompts and responses to improve its products. Check the **Rate limit** page in Google AI Studio to see your project's current limits.
+> **Note on the Free Tier:** Free Tier keys use `gemini-4-helium` with lower rate limits, and Google may use prompts and responses to improve its products. Check the **Rate limit** page in Google AI Studio to see your project's current limits.
 
 ### 2. Optional: Set Up a Paid Tier API Key (Fallback or Primary)
 
