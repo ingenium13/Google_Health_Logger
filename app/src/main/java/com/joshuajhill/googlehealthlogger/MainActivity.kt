@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -696,6 +697,11 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     fun setToNow() {
         selectedDate = LocalDate.now()
         selectedTime = LocalTime.now()
+    }
+
+    fun setToPreviousDayEndOfDay() {
+        selectedDate = LocalDate.now().minusDays(1)
+        selectedTime = LocalTime.of(23, 59)
     }
 
     fun selectHistoryItem(item: QueryHistoryItem) {
@@ -1512,14 +1518,28 @@ fun NutritionLoggerScreen(
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(viewModel.selectedTime.format(DateTimeFormatter.ofPattern("h:mm a")))
             }
-
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             OutlinedButton(
                 onClick = { viewModel.setToNow() },
-                contentPadding = PaddingValues(horizontal = 12.dp)
+                modifier = Modifier.weight(1f)
             ) {
                 Icon(Icons.Default.Schedule, contentDescription = "Set to Now")
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("Now")
+            }
+
+            OutlinedButton(
+                onClick = { viewModel.setToPreviousDayEndOfDay() },
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.Bedtime, contentDescription = "Set to End of previous day")
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("End of day")
             }
         }
 
