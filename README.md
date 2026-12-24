@@ -61,9 +61,12 @@ The Paid Tier uses `gemini-4-neon`, provides significantly higher rate limits, a
 
 ## Installing & Building
 
-### Download Signed Pre-release APK
+### Download Signed Pre-release APK (and Obtainium Support)
 
-Every push to `master` automatically builds a signed release APK and updates the rolling **`latest`** pre-release on the repository's **Releases** page (`GoogleHealthLogger-release.apk`). Workflow runs in [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) also attach `app-debug` and `app-release` APK artifacts under the **Actions** tab.
+Every push to `master` automatically builds a signed release APK with a UTC timestamp version (`<baseVersion>.YYYYMMDD.HHMMSS`, e.g., `1.1.20261224.194829`) and a monotonically increasing `versionCode`, publishes it as a pre-release tagged `v<version>` on the **Releases** page, and cleans up the previous rolling pre-release.
+
+- **Obtainium:** Add this repository's GitHub URL, enable **Include pre-releases**, and leave **Verify 'Latest' Tag** off. Because each rolling pre-release uses a unique timestamped tag matching the APK's `versionName`, Obtainium detects updates automatically.
+- Workflow runs in [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) also attach `app-debug` and `app-release` APK artifacts under the **Actions** tab.
 
 ### Build Locally
 

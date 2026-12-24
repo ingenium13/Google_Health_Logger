@@ -28,6 +28,12 @@ val hasReleaseSigning = signingStoreFile != null &&
     !signingKeyAlias.isNullOrBlank() &&
     !signingKeyPassword.isNullOrBlank()
 
+val baseVersionName = "1.1"
+val appVersionCode = providers.environmentVariable("APP_VERSION_CODE")
+    .orNull?.toIntOrNull() ?: 1
+val appVersionName = providers.environmentVariable("APP_VERSION_NAME")
+    .orNull?.takeIf { it.isNotBlank() } ?: baseVersionName
+
 android {
     namespace = "com.joshuajhill.googlehealthlogger"
     compileSdk {
@@ -38,8 +44,8 @@ android {
         applicationId = "com.joshuajhill.googlehealthlogger"
         minSdk = 37
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.1"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -38,6 +38,22 @@ jobs:
         with:
           cache-provider: basic
 
+      - name: Compute build version
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(sed -n 's/.*val baseVersionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          BASE_VERSION="${BASE_VERSION:-1.1}"
+          EPOCH="$(date -u +%s)"
+          UTC_DATE="$(date -u -d "@${EPOCH}" +%Y%m%d)"
+          UTC_TIME="$(date -u -d "@${EPOCH}" +%H%M%S)"
+          APP_VERSION_NAME="${BASE_VERSION}.${UTC_DATE}.${UTC_TIME}"
+          APP_VERSION_CODE="$((EPOCH - 1700000000))"
+
+          echo "APP_VERSION_NAME=${APP_VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=${APP_VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "Using versionName=${APP_VERSION_NAME}, versionCode=${APP_VERSION_CODE}"
+
       - name: Decode release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -83,15 +99,15 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
-      - name: Update rolling latest pre-release
+      - name: Publish rolling pre-release
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="latest"
+          TAG="v${APP_VERSION_NAME}"
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          RELEASE_APK="${RUNNER_TEMP}/GoogleHealthLogger-release.apk"
+          RELEASE_APK="${RUNNER_TEMP}/GoogleHealthLogger-${APP_VERSION_NAME}-release.apk"
 
           if [ ! -f "$APK_PATH" ]; then
             echo "::error::Signed release APK not found at ${APK_PATH}. Verify signing secrets are configured."
@@ -108,17 +124,21 @@ jobs:
 
           SHORT_SHA="${GITHUB_SHA:0:7}"
           COMMIT_MSG="$(git log -1 --pretty=%s "${GITHUB_SHA}")"
-          NOTES="Automated rolling pre-release built from \`master\` (${SHORT_SHA})."$'\n\n'"**Latest commit:** ${COMMIT_MSG}"
+          NOTES="Automated rolling pre-release \`${APP_VERSION_NAME}\` (versionCode \`${APP_VERSION_CODE}\`) built from \`master\` (${SHORT_SHA})."$'\n\n'"**Latest commit:** ${COMMIT_MSG}"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$RELEASE_APK" --clobber
-            gh release edit "$TAG" \
-              --prerelease \
-              --title "Latest Pre-release (${SHORT_SHA})" \
-              --notes "$NOTES"
-          else
-            gh release create "$TAG" "$RELEASE_APK" \
-              --prerelease \
-              --title "Latest Pre-release (${SHORT_SHA})" \
-              --notes "$NOTES"
-          fi
+          gh release create "$TAG" "$RELEASE_APK" \
+            --prerelease \
+            --title "Pre-release ${APP_VERSION_NAME} (${SHORT_SHA})" \
+            --notes "$NOTES"
+
+          # Clean up previous rolling pre-releases and their tags
+          OLD_TAGS="$(gh release list --limit 100 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName')"
+          while IFS= read -r old_tag; do
+            [ -z "$old_tag" ] && continue
+            if [ "$old_tag" = "$TAG" ]; then
+              continue
+            fi
+            if [ "$old_tag" = "latest" ] || [[ "$old_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]{8}\.[0-9]{6}$ ]]; then
+              gh release delete "$old_tag" --yes --cleanup-tag
+            fi
+          done <<< "$OLD_TAGS"
