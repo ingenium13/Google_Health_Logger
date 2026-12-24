@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -391,10 +392,30 @@ fun processAndCompressImage(context: Context, uri: Uri): String {
     return Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP)
 }
 
-private const val FREE_TIER_GEMINI_API_URL =
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-helium:generateContent"
-private const val PAID_TIER_GEMINI_API_URL =
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
+enum class GeminiModel(
+    val id: String,
+    val displayName: String,
+    val shortLabel: String,
+    val apiUrl: String
+) {
+    GEMINI_4_HELIUM(
+        id = "gemini-4-helium",
+        displayName = "Gemini 4 Helium",
+        shortLabel = "Helium",
+        apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-helium:generateContent"
+    ),
+    GEMINI_4_NEON(
+        id = "gemini-4-neon",
+        displayName = "Gemini 4 Neon",
+        shortLabel = "Neon",
+        apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
+    );
+
+    companion object {
+        fun fromId(id: String?, default: GeminiModel): GeminiModel =
+            entries.find { it.id == id } ?: default
+    }
+}
 
 private const val GEMINI_CONNECT_TIMEOUT_SECONDS = 30L
 private const val GEMINI_WRITE_TIMEOUT_SECONDS = 60L
@@ -416,6 +437,8 @@ suspend fun callGeminiWithFailover(
     context: Context,
     freeKey: String,
     paidKey: String,
+    freeModel: GeminiModel,
+    paidModel: GeminiModel,
     tryFreeFirst: Boolean,
     prompt: String,
     images: List<Uri>,
@@ -433,24 +456,24 @@ suspend fun callGeminiWithFailover(
 
     if (canTryFree) {
         try {
-            val items = executeGeminiRequest(freeKey, FREE_TIER_GEMINI_API_URL, prompt, inlineDataList)
+            val items = executeGeminiRequest(freeKey, freeModel.apiUrl, prompt, inlineDataList)
             return@withContext GeminiExecutionResult(items, usedPaidTier = false)
         } catch (e: Exception) {
             if (paidKey.isNotBlank()) {
                 withContext(Dispatchers.Main) {
-                    onStatusUpdate("Free Tier unavailable (${e.message ?: e.javaClass.simpleName}). Retrying with Paid Tier...")
+                    onStatusUpdate("Free Tier unavailable (${e.message ?: e.javaClass.simpleName}). Retrying with Paid Tier (${paidModel.displayName})...")
                 }
-                val items = executeGeminiRequest(paidKey, PAID_TIER_GEMINI_API_URL, prompt, inlineDataList)
+                val items = executeGeminiRequest(paidKey, paidModel.apiUrl, prompt, inlineDataList)
                 return@withContext GeminiExecutionResult(items, usedPaidTier = true)
             } else {
                 throw e
             }
         }
     } else if (paidKey.isNotBlank()) {
-        val items = executeGeminiRequest(paidKey, PAID_TIER_GEMINI_API_URL, prompt, inlineDataList)
+        val items = executeGeminiRequest(paidKey, paidModel.apiUrl, prompt, inlineDataList)
         return@withContext GeminiExecutionResult(items, usedPaidTier = true)
     } else if (freeKey.isNotBlank()) {
-        val items = executeGeminiRequest(freeKey, FREE_TIER_GEMINI_API_URL, prompt, inlineDataList)
+        val items = executeGeminiRequest(freeKey, freeModel.apiUrl, prompt, inlineDataList)
         return@withContext GeminiExecutionResult(items, usedPaidTier = false)
     } else {
         throw Exception("No API key provided. Please configure an API key.")
@@ -625,6 +648,16 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     )
         private set
 
+    var freeTierModel by mutableStateOf(
+        GeminiModel.fromId(prefs.getString("free_tier_model", null), GeminiModel.GEMINI_4_HELIUM)
+    )
+        private set
+
+    var paidTierModel by mutableStateOf(
+        GeminiModel.fromId(prefs.getString("paid_tier_model", null), GeminiModel.GEMINI_4_NEON)
+    )
+        private set
+
     var tryFreeTierFirst by mutableStateOf(
         prefs.getBoolean("try_free_tier_first", true)
     )
@@ -663,6 +696,16 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     fun updatePaidApiKey(key: String) {
         paidApiKey = key
         prefs.edit { putString("paid_api_key", key) }
+    }
+
+    fun updateFreeTierModel(model: GeminiModel) {
+        freeTierModel = model
+        prefs.edit { putString("free_tier_model", model.id) }
+    }
+
+    fun updatePaidTierModel(model: GeminiModel) {
+        paidTierModel = model
+        prefs.edit { putString("paid_tier_model", model.id) }
     }
 
     fun updateTryFreeTierFirst(tryFree: Boolean) {
@@ -828,9 +871,11 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             isAnalyzing = true
             statusMessage = if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
-                "Analyzing with Gemini (trying Free tier)..."
+                "Analyzing with ${freeTierModel.displayName} (trying Free tier)..."
+            } else if (paidApiKey.isNotBlank()) {
+                "Analyzing with ${paidTierModel.displayName} (using Paid tier)..."
             } else {
-                "Analyzing with Gemini (using Paid tier)..."
+                "Analyzing with ${freeTierModel.displayName} (using Free tier)..."
             }
 
             try {
@@ -838,6 +883,8 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                     context = getApplication(),
                     freeKey = freeApiKey.trim(),
                     paidKey = paidApiKey.trim(),
+                    freeModel = freeTierModel,
+                    paidModel = paidTierModel,
                     tryFreeFirst = tryFreeTierFirst,
                     prompt = promptText,
                     images = selectedImages.toList(),
@@ -862,12 +909,12 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
 
                 statusMessage = if (executionResult.usedPaidTier) {
                     if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
-                        "Free tier unavailable. Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
+                        "Free tier unavailable. Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier (${paidTierModel.displayName})!"
                     } else {
-                        "Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier!"
+                        "Successfully retrieved ${executionResult.items.size} item(s) using Paid Tier (${paidTierModel.displayName})!"
                     }
                 } else {
-                    "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier!"
+                    "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier (${freeTierModel.displayName})!"
                 }
             } catch (e: Exception) {
                 statusMessage = "Error: ${e.localizedMessage ?: e.javaClass.simpleName}"
@@ -1159,25 +1206,45 @@ fun NutritionLoggerScreen(
         }
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Free API Key (Primary)
-        OutlinedTextField(
-            value = viewModel.freeApiKey,
-            onValueChange = { viewModel.updateFreeApiKey(it) },
-            label = { Text("Free Tier API Key (Primary)") },
+        // Free API Key (Primary) + Model Selector
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            OutlinedTextField(
+                value = viewModel.freeApiKey,
+                onValueChange = { viewModel.updateFreeApiKey(it) },
+                label = { Text("Free Tier API Key (Primary)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            ModelDropdownButton(
+                selectedModel = viewModel.freeTierModel,
+                onModelSelected = { viewModel.updateFreeTierModel(it) }
+            )
+        }
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Paid API Key (Fallback)
-        OutlinedTextField(
-            value = viewModel.paidApiKey,
-            onValueChange = { viewModel.updatePaidApiKey(it) },
-            label = { Text("Paid Tier API Key (Fallback if 503/Busy)") },
+        // Paid API Key (Fallback) + Model Selector
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            OutlinedTextField(
+                value = viewModel.paidApiKey,
+                onValueChange = { viewModel.updatePaidApiKey(it) },
+                label = { Text("Paid Tier API Key (Fallback if 503/Busy)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            ModelDropdownButton(
+                selectedModel = viewModel.paidTierModel,
+                onModelSelected = { viewModel.updatePaidTierModel(it) }
+            )
+        }
 
         Spacer(modifier = Modifier.height(4.dp))
 
@@ -1801,6 +1868,60 @@ fun NutritionLoggerScreen(
                     modifier = Modifier.padding(12.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ModelDropdownButton(
+    selectedModel: GeminiModel,
+    onModelSelected: (GeminiModel) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        OutlinedButton(
+            onClick = { expanded = true },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            modifier = Modifier.height(56.dp),
+            shape = RoundedCornerShape(4.dp)
+        ) {
+            Text(
+                text = selectedModel.shortLabel,
+                maxLines = 1
+            )
+            Icon(
+                imageVector = Icons.Default.ArrowDropDown,
+                contentDescription = "Select Gemini model",
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            GeminiModel.entries.forEach { model ->
+                DropdownMenuItem(
+                    text = { Text(model.displayName) },
+                    trailingIcon = if (model == selectedModel) {
+                        {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Selected",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        onModelSelected(model)
+                        expanded = false
+                    }
                 )
             }
         }
