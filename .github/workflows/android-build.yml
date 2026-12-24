@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,8 +38,36 @@ jobs:
         with:
           cache-provider: basic
 
+      - name: Decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            echo "SIGNING_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/master" ]; then
+            echo "::error::Missing one or more required signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
+          else
+            echo "Signing secrets not configured for this event; release APK will be unsigned."
+          fi
+
       - name: Run unit tests and build APKs
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
@@ -54,3 +82,43 @@ jobs:
           name: app-release
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Update rolling latest pre-release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="latest"
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          RELEASE_APK="${RUNNER_TEMP}/GoogleHealthLogger-release.apk"
+
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Signed release APK not found at ${APK_PATH}. Verify signing secrets are configured."
+            exit 1
+          fi
+
+          APKSIGNER="$(ls -1 "${ANDROID_HOME}/build-tools"/*/apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify "$APK_PATH"
+
+          cp "$APK_PATH" "$RELEASE_APK"
+
+          git tag -f "$TAG" "${GITHUB_SHA}"
+          git push -f origin "$TAG"
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          COMMIT_MSG="$(git log -1 --pretty=%s "${GITHUB_SHA}")"
+          NOTES="Automated rolling pre-release built from \`master\` (${SHORT_SHA})."$'\n\n'"**Latest commit:** ${COMMIT_MSG}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RELEASE_APK" --clobber
+            gh release edit "$TAG" \
+              --prerelease \
+              --title "Latest Pre-release (${SHORT_SHA})" \
+              --notes "$NOTES"
+          else
+            gh release create "$TAG" "$RELEASE_APK" \
+              --prerelease \
+              --title "Latest Pre-release (${SHORT_SHA})" \
+              --notes "$NOTES"
+          fi

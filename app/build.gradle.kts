@@ -1,7 +1,32 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+
+val signingStorePath = providers.environmentVariable("SIGNING_KEYSTORE_PATH").orNull
+    ?: keystoreProperties.getProperty("storeFile")
+val signingStorePassword = providers.environmentVariable("SIGNING_STORE_PASSWORD").orNull
+    ?: keystoreProperties.getProperty("storePassword")
+val signingKeyAlias = providers.environmentVariable("SIGNING_KEY_ALIAS").orNull
+    ?: keystoreProperties.getProperty("keyAlias")
+val signingKeyPassword = providers.environmentVariable("SIGNING_KEY_PASSWORD").orNull
+    ?: keystoreProperties.getProperty("keyPassword")
+
+val signingStoreFile = signingStorePath?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+val hasReleaseSigning = signingStoreFile != null &&
+    signingStoreFile.exists() &&
+    !signingStorePassword.isNullOrBlank() &&
+    !signingKeyAlias.isNullOrBlank() &&
+    !signingKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.joshuajhill.googlehealthlogger"
@@ -19,9 +44,22 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = signingStoreFile
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
             }

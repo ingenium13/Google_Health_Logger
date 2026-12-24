@@ -61,15 +61,28 @@ The Paid Tier uses `gemini-4-neon`, provides significantly higher rate limits, a
 
 ## Installing & Building
 
-### Download from GitHub Actions
+### Download Signed Pre-release APK
 
-Automated builds are configured in [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml). Every push to `master` (or manual workflow dispatch) runs unit tests and publishes installable `app-debug` and `app-release` APK artifacts under the repository's **Actions** tab.
+Every push to `master` automatically builds a signed release APK and updates the rolling **`latest`** pre-release on the repository's **Releases** page (`GoogleHealthLogger-release.apk`). Workflow runs in [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) also attach `app-debug` and `app-release` APK artifacts under the **Actions** tab.
 
 ### Build Locally
 
 **Prerequisites:**
 - **JDK 25** (configured via [`gradle/gradle-daemon-jvm.properties`](gradle/gradle-daemon-jvm.properties))
 - **Android SDK** with `platform-tools`, `platforms;android-37.0`, and `build-tools;37.0.0`
+
+**Release Signing (Local):**
+
+Place your release keystore (`release.jks`) and a `keystore.properties` file in the project root (both are excluded from Git via [`.gitignore`](.gitignore)):
+
+```properties
+storeFile=release.jks
+storePassword=<your-store-password>
+keyAlias=release
+keyPassword=<your-key-password>
+```
+
+If `keystore.properties` (and the `SIGNING_*` environment variables) are not present, `:app:assembleRelease` produces an unsigned APK.
 
 **Commands:**
 
@@ -80,8 +93,31 @@ Automated builds are configured in [`.github/workflows/android-build.yml`](.gith
 # Build debug APK
 ./gradlew :app:assembleDebug
 
-# Build release APK
+# Build signed release APK
 ./gradlew :app:assembleRelease
 ```
 
 Built APKs are written to `app/build/outputs/apk/debug/` and `app/build/outputs/apk/release/`.
+
+### Configuring Signed Builds in GitHub Actions
+
+To enable signed release builds and automatic updates to the rolling `latest` pre-release on pushes to `master`, add the following repository secrets in GitHub under **Settings → Secrets and variables → Actions → New repository secret**:
+
+| Secret Name | Value |
+| :--- | :--- |
+| `KEYSTORE_BASE64` | Base64-encoded contents of `release.jks` (single line, no line breaks) |
+| `KEYSTORE_PASSWORD` | `storePassword` value from `keystore.properties` |
+| `KEY_ALIAS` | `keyAlias` value from `keystore.properties` (e.g., `release`) |
+| `KEY_PASSWORD` | `keyPassword` value from `keystore.properties` |
+
+Generate the `KEYSTORE_BASE64` value locally:
+
+```bash
+# macOS (copies directly to clipboard)
+base64 -i release.jks | tr -d '\n' | pbcopy
+
+# Linux
+base64 -w 0 release.jks
+```
+
+> **Important:** Back up `release.jks` and `keystore.properties` securely (e.g., in a password manager). If the signing key is lost, future builds signed with a different key cannot be installed over existing installations without uninstalling the app first. Also ensure **Settings → Actions → General → Workflow permissions** allows GitHub Actions to create/update releases (or relies on the workflow's `contents: write` permission).
