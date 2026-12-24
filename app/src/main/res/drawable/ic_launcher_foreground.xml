@@ -1,30 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M31,63.928c0,0 6.4,-11 12.1,-13.1c7.2,-2.6 26,-1.4 26,-1.4l38.1,38.1L107,108.928l-32,-1L31,63.928z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="85.84757"
-                android:endY="92.4963"
-                android:startX="42.9492"
-                android:startY="49.59793"
-                android:type="linear">
-                <item
-                    android:color="#44000000"
-                    android:offset="0.0" />
-                <item
-                    android:color="#00000000"
-                    android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
+
+    <!-- Subtle inner tint inside the heart -->
     <path
-        android:fillColor="#FFFFFF"
-        android:fillType="nonZero"
-        android:pathData="M65.3,45.828l3.8,-6.6c0.2,-0.4 0.1,-0.9 -0.3,-1.1c-0.4,-0.2 -0.9,-0.1 -1.1,0.3l-3.9,6.7c-6.3,-2.8 -13.4,-2.8 -19.7,0l-3.9,-6.7c-0.2,-0.4 -0.7,-0.5 -1.1,-0.3C38.8,38.328 38.7,38.828 38.9,39.228l3.8,6.6C36.2,49.428 31.7,56.028 31,63.928h46C76.3,56.028 71.8,49.428 65.3,45.828zM43.4,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2c-0.3,-0.7 -0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C45.3,56.528 44.5,57.328 43.4,57.328L43.4,57.328zM64.6,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2s-0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C66.5,56.528 65.6,57.328 64.6,57.328L64.6,57.328z"
-        android:strokeWidth="1"
-        android:strokeColor="#00000000" />
+        android:fillColor="#0D4285F4"
+        android:pathData="M54,42.5 C48.5,33.5 31.5,34.5 31.5,48.0 C31.5,58.5 44.5,67.5 54,75.5 C63.5,67.5 76.5,58.5 76.5,48.0 C76.5,34.5 59.5,33.5 54,42.5 Z" />
+
+    <!-- Bottom-left heart ribbon (Google Yellow) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31.5,48.0 C31.5,58.5 44.5,67.5 54,75.5"
+        android:strokeWidth="6.6"
+        android:strokeColor="#FBBC04"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Bottom-right heart ribbon (Google Green) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,75.5 C63.5,67.5 76.5,58.5 76.5,48.0"
+        android:strokeWidth="6.6"
+        android:strokeColor="#34A853"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Top-right heart ribbon (Google Blue) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M76.5,48.0 C76.5,34.5 59.5,33.5 54,42.5"
+        android:strokeWidth="6.6"
+        android:strokeColor="#4285F4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Top-left heart ribbon (Google Red) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,42.5 C48.5,33.5 31.5,34.5 31.5,48.0"
+        android:strokeWidth="6.6"
+        android:strokeColor="#EA4335"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Fork (left) -->
+    <path
+        android:fillColor="#3C4043"
+        android:pathData="M46.2,45.8 C46.75,45.8 47.1,46.15 47.1,46.7 L47.1,51.6 L48.2,51.6 L48.2,46.7 C48.2,46.15 48.55,45.8 49.1,45.8 C49.65,45.8 50.0,46.15 50.0,46.7 L50.0,51.6 L51.1,51.6 L51.1,46.7 C51.1,46.15 51.45,45.8 52.0,45.8 C52.55,45.8 52.9,46.15 52.9,46.7 L52.9,52.0 C52.9,53.9 51.75,55.3 50.3,55.75 L50.3,62.7 C50.3,63.35 49.75,63.9 49.1,63.9 C48.45,63.9 47.9,63.35 47.9,62.7 L47.9,55.75 C46.45,55.3 45.3,53.9 45.3,52.0 L45.3,46.7 C45.3,46.15 45.65,45.8 46.2,45.8 Z" />
+
+    <!-- Knife (right) -->
+    <path
+        android:fillColor="#3C4043"
+        android:pathData="M61.6,45.8 C62.2,45.8 62.6,46.25 62.6,46.85 L62.6,62.7 C62.6,63.35 62.05,63.9 61.35,63.9 C60.65,63.9 60.1,63.35 60.1,62.7 L60.1,56.8 L58.6,56.8 C57.85,56.8 57.3,56.25 57.3,55.5 L57.3,50.9 C57.3,47.75 59.15,45.8 61.6,45.8 Z" />
+
 </vector>
