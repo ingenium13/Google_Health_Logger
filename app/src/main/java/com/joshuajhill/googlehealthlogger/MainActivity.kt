@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PostAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -71,17 +72,26 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.rememberAsyncImagePainter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -90,6 +100,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -445,6 +457,7 @@ suspend fun callGeminiWithFailover(
     onStatusUpdate: (String) -> Unit
 ): GeminiExecutionResult = withContext(Dispatchers.IO) {
     val inlineDataList = images.map { uri ->
+        ensureActive()
         val base64Data = processAndCompressImage(context, uri)
         JSONObject().apply {
             put("mime_type", "image/jpeg")
@@ -452,12 +465,15 @@ suspend fun callGeminiWithFailover(
         }
     }
 
+    ensureActive()
     val canTryFree = tryFreeFirst && freeKey.isNotBlank()
 
     if (canTryFree) {
         try {
             val items = executeGeminiRequest(freeKey, freeModel.apiUrl, prompt, inlineDataList)
             return@withContext GeminiExecutionResult(items, usedPaidTier = false)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             if (paidKey.isNotBlank()) {
                 withContext(Dispatchers.Main) {
@@ -480,7 +496,7 @@ suspend fun callGeminiWithFailover(
     }
 }
 
-fun executeGeminiRequest(
+suspend fun executeGeminiRequest(
     apiKey: String,
     apiUrl: String,
     prompt: String,
@@ -528,14 +544,39 @@ fun executeGeminiRequest(
         .post(requestBodyJson.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
-    val responseBody = geminiHttpClient.newCall(request).execute().use { response ->
-        val body = response.body.string().ifBlank {
-            throw Exception("Empty response from Gemini")
+    val call = geminiHttpClient.newCall(request)
+    val responseBody = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation {
+            call.cancel()
         }
-        if (!response.isSuccessful) {
-            throw Exception("HTTP ${response.code}: $body")
-        }
-        body
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) {
+                    continuation.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val body = response.use { res ->
+                        val text = res.body.string().ifBlank {
+                            throw Exception("Empty response from Gemini")
+                        }
+                        if (!res.isSuccessful) {
+                            throw Exception("HTTP ${res.code}: $text")
+                        }
+                        text
+                    }
+                    if (continuation.isActive) {
+                        continuation.resume(body)
+                    }
+                } catch (e: Exception) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(e)
+                    }
+                }
+            }
+        })
     }
 
     val root = JSONObject(responseBody)
@@ -858,7 +899,18 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
         activeHistoryId = null
     }
 
+    private var analysisJob: Job? = null
+
+    fun stopAnalysis() {
+        val job = analysisJob ?: return
+        analysisJob = null
+        isAnalyzing = false
+        statusMessage = "Analysis stopped."
+        job.cancel()
+    }
+
     fun analyzeWithGemini() {
+        if (isAnalyzing) return
         if (freeApiKey.isBlank() && paidApiKey.isBlank()) {
             statusMessage = "Enter at least one Gemini API key"
             return
@@ -868,16 +920,15 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        viewModelScope.launch {
-            isAnalyzing = true
-            statusMessage = if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
-                "Analyzing with ${freeTierModel.displayName} (trying Free tier)..."
-            } else if (paidApiKey.isNotBlank()) {
-                "Analyzing with ${paidTierModel.displayName} (using Paid tier)..."
-            } else {
-                "Analyzing with ${freeTierModel.displayName} (using Free tier)..."
-            }
+        statusMessage = if (tryFreeTierFirst && freeApiKey.isNotBlank()) {
+            "Analyzing with ${freeTierModel.displayName} (trying Free tier)..."
+        } else if (paidApiKey.isNotBlank()) {
+            "Analyzing with ${paidTierModel.displayName} (using Paid tier)..."
+        } else {
+            "Analyzing with ${freeTierModel.displayName} (using Free tier)..."
+        }
 
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val executionResult = callGeminiWithFailover(
                     context = getApplication(),
@@ -916,12 +967,20 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                 } else {
                     "Successfully retrieved ${executionResult.items.size} item(s) using Free Tier (${freeTierModel.displayName})!"
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 statusMessage = "Error: ${e.localizedMessage ?: e.javaClass.simpleName}"
             } finally {
-                isAnalyzing = false
+                if (analysisJob === coroutineContext[Job]) {
+                    isAnalyzing = false
+                    analysisJob = null
+                }
             }
         }
+        analysisJob = job
+        isAnalyzing = true
+        job.start()
     }
 
     fun confirmAndLogToHealthConnect(
@@ -1612,20 +1671,40 @@ fun NutritionLoggerScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        // Primary Action: Analyze / Re-analyze
-        Button(
-            onClick = { viewModel.analyzeWithGemini() },
+        // Primary Action: Analyze / Re-analyze + Stop
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            enabled = !viewModel.isAnalyzing && !viewModel.isSubmitting
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            if (viewModel.isAnalyzing) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Analyzing...")
-            } else {
-                Icon(if (viewModel.reviewItems.isNotEmpty()) Icons.Default.Refresh else Icons.Default.Edit, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (viewModel.reviewItems.isNotEmpty()) "Re-analyze with Gemini" else "Analyze with Gemini")
+            Button(
+                onClick = { viewModel.analyzeWithGemini() },
+                modifier = Modifier.weight(1f),
+                enabled = !viewModel.isAnalyzing && !viewModel.isSubmitting,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                if (viewModel.isAnalyzing) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Analyzing...")
+                } else {
+                    Icon(if (viewModel.reviewItems.isNotEmpty()) Icons.Default.Refresh else Icons.Default.Edit, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (viewModel.reviewItems.isNotEmpty()) "Re-analyze with Gemini" else "Analyze with Gemini")
+                }
+            }
+
+            OutlinedButton(
+                onClick = { viewModel.stopAnalysis() },
+                enabled = viewModel.isAnalyzing,
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Icon(Icons.Default.Stop, contentDescription = "Stop Analysis")
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Stop")
             }
         }
 
