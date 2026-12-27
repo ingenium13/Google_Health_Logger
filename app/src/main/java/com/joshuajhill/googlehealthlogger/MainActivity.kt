@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PostAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -55,6 +56,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.core.content.edit
@@ -179,6 +181,22 @@ data class QueryHistoryItem(
     val loggedRecordIds: List<String> = emptyList(),
     val items: List<NutritionItem> = emptyList(),
 )
+
+fun matchesHistoryQuery(item: QueryHistoryItem, query: String): Boolean {
+    val terms = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return terms.all { term ->
+        item.promptText.contains(term, ignoreCase = true) ||
+            item.items.any { it.name.contains(term, ignoreCase = true) }
+    }
+}
+
+fun filterQueryHistory(
+    history: List<QueryHistoryItem>,
+    query: String,
+): List<QueryHistoryItem> {
+    if (query.isBlank()) return history
+    return history.filter { matchesHistoryQuery(it, query) }
+}
 
 fun saveHistory(history: List<QueryHistoryItem>, prefs: SharedPreferences) {
     val array = JSONArray()
@@ -719,6 +737,8 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
         addAll(loadHistory(prefs))
     }
 
+    var historySearchQuery by mutableStateOf("")
+
     var activeHistoryId by mutableStateOf<String?>(null)
 
     var isAnalyzing by mutableStateOf(value = false)
@@ -848,6 +868,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearHistory() {
         queryHistory.clear()
+        historySearchQuery = ""
         saveHistory(emptyList(), prefs)
     }
 
@@ -1477,94 +1498,157 @@ fun NutritionLoggerScreen(
                             modifier = Modifier.padding(vertical = 8.dp)
                         )
                     } else {
+                        OutlinedTextField(
+                            value = viewModel.historySearchQuery,
+                            onValueChange = { viewModel.historySearchQuery = it },
+                            placeholder = { Text("Search prompts or food names...") },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Search,
+                                    contentDescription = null
+                                )
+                            },
+                            trailingIcon = {
+                                if (viewModel.historySearchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { viewModel.historySearchQuery = "" }) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Clear search"
+                                        )
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        val filteredHistory = filterQueryHistory(
+                            viewModel.queryHistory,
+                            viewModel.historySearchQuery
+                        )
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
+                            if (viewModel.historySearchQuery.isNotBlank()) {
+                                Text(
+                                    text = "Showing ${filteredHistory.size} of ${viewModel.queryHistory.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.width(1.dp))
+                            }
                             TextButton(onClick = { viewModel.clearHistory() }) {
                                 Text("Clear History", color = MaterialTheme.colorScheme.error)
                             }
                         }
 
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .heightIn(max = 280.dp)
-                                .verticalScroll(rememberScrollState())
-                        ) {
-                            viewModel.queryHistory.forEach { historyItem ->
-                                Card(
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            viewModel.selectHistoryItem(historyItem)
-                                            isHistoryExpanded = false
-                                        }
-                                ) {
-                                    Row(
+                        if (filteredHistory.isEmpty()) {
+                            Text(
+                                text = "No matching history entries.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        } else {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .heightIn(max = 280.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                filteredHistory.forEach { historyItem ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .clickable {
+                                                viewModel.selectHistoryItem(historyItem)
+                                                isHistoryExpanded = false
+                                            }
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            val noteText = historyItem.promptText.ifBlank { "Photo-only submission" }
-                                            Text(
-                                                text = noteText,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                maxLines = 2,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                if (historyItem.loggedRecordIds.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                val noteText = historyItem.promptText.ifBlank { "Photo-only submission" }
+                                                Text(
+                                                    text = noteText,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                                val foodNames = historyItem.items
+                                                    .map { it.name.trim() }
+                                                    .filter { it.isNotEmpty() }
+                                                    .joinToString(", ")
+                                                if (foodNames.isNotEmpty()) {
+                                                    Spacer(modifier = Modifier.height(2.dp))
                                                     Text(
-                                                        text = "Logged in Health Connect • ",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.primary
+                                                        text = foodNames,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
                                                 }
-                                                if (historyItem.imageUris.isNotEmpty()) {
-                                                    Icon(
-                                                        Icons.Default.PhotoCamera,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(14.dp),
-                                                        tint = MaterialTheme.colorScheme.outline
-                                                    )
-                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    if (historyItem.loggedRecordIds.isNotEmpty()) {
+                                                        Text(
+                                                            text = "Logged in Health Connect • ",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
+                                                    if (historyItem.imageUris.isNotEmpty()) {
+                                                        Icon(
+                                                            Icons.Default.PhotoCamera,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(14.dp),
+                                                            tint = MaterialTheme.colorScheme.outline
+                                                        )
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text(
+                                                            text = "${historyItem.imageUris.size} photo(s) • ",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.outline
+                                                        )
+                                                    }
+                                                    val formattedTime = DateTimeFormatter.ofPattern("MMM d, h:mm a")
+                                                        .format(
+                                                            LocalDateTime.ofInstant(
+                                                                Instant.ofEpochMilli(historyItem.timestamp),
+                                                                ZoneId.systemDefault()
+                                                            )
+                                                        )
                                                     Text(
-                                                        text = "${historyItem.imageUris.size} photo(s) • ",
+                                                        text = formattedTime,
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.outline
                                                     )
                                                 }
-                                                val formattedTime = DateTimeFormatter.ofPattern("MMM d, h:mm a")
-                                                    .format(
-                                                        LocalDateTime.ofInstant(
-                                                            Instant.ofEpochMilli(historyItem.timestamp),
-                                                            ZoneId.systemDefault()
-                                                        )
-                                                    )
-                                                Text(
-                                                    text = formattedTime,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.outline
+                                            }
+
+                                            IconButton(
+                                                onClick = {
+                                                    viewModel.deleteHistoryItem(healthConnectClient, historyItem)
+                                                }
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.DeleteOutline,
+                                                    contentDescription = "Delete entry",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(20.dp)
                                                 )
                                             }
-                                        }
-
-                                        IconButton(
-                                            onClick = {
-                                                viewModel.deleteHistoryItem(healthConnectClient, historyItem)
-                                            }
-                                        ) {
-                                            Icon(
-                                                Icons.Default.DeleteOutline,
-                                                contentDescription = "Delete entry",
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(20.dp)
-                                            )
                                         }
                                     }
                                 }
