@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
@@ -24,9 +25,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -46,15 +49,18 @@ import androidx.compose.material.icons.filled.PostAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -135,7 +141,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    NutritionLoggerScreen()
+                    NutritionLoggerApp()
                 }
             }
         }
@@ -189,6 +195,18 @@ fun matchesHistoryQuery(item: QueryHistoryItem, query: String): Boolean {
             item.items.any { it.name.contains(term, ignoreCase = true) }
     }
 }
+
+const val DEFAULT_MAX_HISTORY_SIZE = 50
+const val MIN_HISTORY_SIZE = 1
+const val MAX_HISTORY_SIZE = 1000
+
+fun sanitizeMaxHistorySize(value: Int): Int =
+    value.coerceIn(MIN_HISTORY_SIZE, MAX_HISTORY_SIZE)
+
+fun trimHistoryToSize(
+    history: List<QueryHistoryItem>,
+    maxSize: Int,
+): List<QueryHistoryItem> = history.take(sanitizeMaxHistorySize(maxSize))
 
 fun filterQueryHistory(
     history: List<QueryHistoryItem>,
@@ -722,6 +740,11 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     )
         private set
 
+    var maxHistorySize by mutableIntStateOf(
+        sanitizeMaxHistorySize(prefs.getInt("max_history_size", DEFAULT_MAX_HISTORY_SIZE))
+    )
+        private set
+
     var promptText by mutableStateOf("")
     val selectedImages = mutableStateListOf<Uri>()
 
@@ -734,7 +757,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     val reviewItems = mutableStateListOf<NutritionItem>()
 
     val queryHistory = mutableStateListOf<QueryHistoryItem>().apply {
-        addAll(loadHistory(prefs))
+        addAll(trimHistoryToSize(loadHistory(prefs), maxHistorySize))
     }
 
     var historySearchQuery by mutableStateOf("")
@@ -772,6 +795,22 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     fun updateTryFreeTierFirst(tryFree: Boolean) {
         tryFreeTierFirst = tryFree
         prefs.edit { putBoolean("try_free_tier_first", tryFree) }
+    }
+
+    fun updateMaxHistorySize(newSize: Int) {
+        val sanitized = sanitizeMaxHistorySize(newSize)
+        maxHistorySize = sanitized
+        prefs.edit { putInt("max_history_size", sanitized) }
+        if (queryHistory.size > sanitized) {
+            trimQueryHistory()
+            saveHistory(queryHistory.toList(), prefs)
+        }
+    }
+
+    private fun trimQueryHistory() {
+        while (queryHistory.size > maxHistorySize) {
+            queryHistory.removeAt(queryHistory.lastIndex)
+        }
     }
 
     fun addImage(uri: Uri) {
@@ -933,7 +972,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
     fun analyzeWithGemini() {
         if (isAnalyzing) return
         if (freeApiKey.isBlank() && paidApiKey.isBlank()) {
-            statusMessage = "Enter at least one Gemini API key"
+            statusMessage = "Enter at least one Gemini API key in Settings"
             return
         }
         if (selectedImages.isEmpty() && promptText.isBlank()) {
@@ -966,7 +1005,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                 reviewItems.clear()
                 reviewItems.addAll(executionResult.items)
 
-                // Save submission to history (keeping max 50)
+                // Save submission to history (respecting configured maxHistorySize)
                 val historyItem = QueryHistoryItem(
                     promptText = promptText,
                     imageUris = selectedImages.map { it.toString() },
@@ -974,9 +1013,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 activeHistoryId = historyItem.id
                 queryHistory.add(0, historyItem)
-                while (queryHistory.size > 50) {
-                    queryHistory.removeAt(queryHistory.lastIndex)
-                }
+                trimQueryHistory()
                 saveHistory(queryHistory.toList(), prefs)
 
                 statusMessage = if (executionResult.usedPaidTier) {
@@ -1107,9 +1144,7 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                         activeHistoryId = newHist.id
                         queryHistory.add(0, newHist)
-                        while (queryHistory.size > 50) {
-                            queryHistory.removeAt(queryHistory.lastIndex)
-                        }
+                        trimQueryHistory()
                         saveHistory(queryHistory.toList(), prefs)
                     } else {
                         updateHistoryWithLoggedRecords(updatedRecordIds, updatedItems)
@@ -1202,16 +1237,213 @@ class NutritionViewModel(application: Application) : AndroidViewModel(applicatio
             activeHistoryId = newHist.id
             queryHistory.add(0, newHist)
         }
-        while (queryHistory.size > 50) {
-            queryHistory.removeAt(queryHistory.lastIndex)
-        }
+        trimQueryHistory()
         saveHistory(queryHistory.toList(), prefs)
     }
 }
 
 @Composable
-fun NutritionLoggerScreen(
+fun NutritionLoggerApp(
     viewModel: NutritionViewModel = viewModel()
+) {
+    var showSettings by rememberSaveable { mutableStateOf(value = false) }
+
+    if (showSettings) {
+        BackHandler {
+            showSettings = false
+        }
+        SettingsScreen(
+            viewModel = viewModel,
+            onNavigateBack = { showSettings = false }
+        )
+    } else {
+        NutritionLoggerScreen(
+            viewModel = viewModel,
+            onOpenSettings = { showSettings = true }
+        )
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    viewModel: NutritionViewModel,
+    onNavigateBack: () -> Unit
+) {
+    val scrollState = rememberScrollState()
+    var historyLimitInput by remember(viewModel.maxHistorySize) {
+        mutableStateOf(viewModel.maxHistorySize.toString())
+    }
+    val parsedLimit = historyLimitInput.toIntOrNull()
+    val isLimitValid = parsedLimit != null && parsedLimit in MIN_HISTORY_SIZE..MAX_HISTORY_SIZE
+    val isLimitChanged = isLimitValid && parsedLimit != viewModel.maxHistorySize
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .padding(16.dp)
+            .verticalScroll(scrollState)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onNavigateBack) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = MaterialTheme.colorScheme.onBackground
+                )
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = "Settings",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Text(
+            text = "Gemini API & Models",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Free API Key (Primary) + Model Selector
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            OutlinedTextField(
+                value = viewModel.freeApiKey,
+                onValueChange = { viewModel.updateFreeApiKey(it) },
+                label = { Text("Free Tier API Key (Primary)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            ModelDropdownButton(
+                selectedModel = viewModel.freeTierModel,
+                onModelSelected = { viewModel.updateFreeTierModel(it) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Paid API Key (Fallback) + Model Selector
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            OutlinedTextField(
+                value = viewModel.paidApiKey,
+                onValueChange = { viewModel.updatePaidApiKey(it) },
+                label = { Text("Paid Tier API Key (Fallback if 503/Busy)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            ModelDropdownButton(
+                selectedModel = viewModel.paidTierModel,
+                onModelSelected = { viewModel.updatePaidTierModel(it) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Text(
+            text = "Query History",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Currently storing ${viewModel.queryHistory.size} of up to ${viewModel.maxHistorySize} entries.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = historyLimitInput,
+                onValueChange = { input ->
+                    historyLimitInput = input.filter { it.isDigit() }
+                },
+                label = { Text("Max History Entries") },
+                isError = !isLimitValid,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (isLimitValid) {
+                            viewModel.updateMaxHistorySize(parsedLimit)
+                        }
+                    }
+                ),
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    if (isLimitValid) {
+                        viewModel.updateMaxHistorySize(parsedLimit)
+                    }
+                },
+                enabled = isLimitChanged,
+                modifier = Modifier.height(56.dp)
+            ) {
+                Text("Apply")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        val helperText = when {
+            !isLimitValid -> "Enter a number between $MIN_HISTORY_SIZE and $MAX_HISTORY_SIZE."
+            isLimitChanged && parsedLimit < viewModel.queryHistory.size ->
+                "Applying will remove the oldest ${viewModel.queryHistory.size - parsedLimit} stored entry(s)."
+            else -> "Default is $DEFAULT_MAX_HISTORY_SIZE entries ($MIN_HISTORY_SIZE–$MAX_HISTORY_SIZE)."
+        }
+        Text(
+            text = helperText,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (!isLimitValid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(25, 50, 100, 200, 500).forEach { preset ->
+                FilterChip(
+                    selected = viewModel.maxHistorySize == preset,
+                    onClick = {
+                        historyLimitInput = preset.toString()
+                        viewModel.updateMaxHistorySize(preset)
+                    },
+                    label = { Text(preset.toString()) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun NutritionLoggerScreen(
+    viewModel: NutritionViewModel = viewModel(),
+    onOpenSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
@@ -1283,50 +1515,15 @@ fun NutritionLoggerScreen(
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("New")
             }
+            IconButton(onClick = onOpenSettings) {
+                Icon(
+                    Icons.Default.Settings,
+                    contentDescription = "Settings",
+                    tint = MaterialTheme.colorScheme.onBackground
+                )
+            }
         }
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Free API Key (Primary) + Model Selector
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
-            OutlinedTextField(
-                value = viewModel.freeApiKey,
-                onValueChange = { viewModel.updateFreeApiKey(it) },
-                label = { Text("Free Tier API Key (Primary)") },
-                modifier = Modifier.weight(1f),
-                singleLine = true
-            )
-            ModelDropdownButton(
-                selectedModel = viewModel.freeTierModel,
-                onModelSelected = { viewModel.updateFreeTierModel(it) }
-            )
-        }
-
         Spacer(modifier = Modifier.height(8.dp))
-
-        // Paid API Key (Fallback) + Model Selector
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
-            OutlinedTextField(
-                value = viewModel.paidApiKey,
-                onValueChange = { viewModel.updatePaidApiKey(it) },
-                label = { Text("Paid Tier API Key (Fallback if 503/Busy)") },
-                modifier = Modifier.weight(1f),
-                singleLine = true
-            )
-            ModelDropdownButton(
-                selectedModel = viewModel.paidTierModel,
-                onModelSelected = { viewModel.updatePaidTierModel(it) }
-            )
-        }
-
-        Spacer(modifier = Modifier.height(4.dp))
 
         Row(
             verticalAlignment = Alignment.CenterVertically,

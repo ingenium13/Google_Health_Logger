@@ -71,4 +71,25 @@ class QueryHistoryFilterTest {
         val result = filterQueryHistory(history, "pizza")
         assertTrue(result.isEmpty())
     }
+
+    @Test
+    fun sanitizeMaxHistorySize_clampsToBounds() {
+        assertEquals(MIN_HISTORY_SIZE, sanitizeMaxHistorySize(0))
+        assertEquals(MIN_HISTORY_SIZE, sanitizeMaxHistorySize(-10))
+        assertEquals(DEFAULT_MAX_HISTORY_SIZE, sanitizeMaxHistorySize(50))
+        assertEquals(250, sanitizeMaxHistorySize(250))
+        assertEquals(MAX_HISTORY_SIZE, sanitizeMaxHistorySize(5000))
+    }
+
+    @Test
+    fun trimHistoryToSize_keepsNewestEntriesUpToLimit() {
+        val trimmed = trimHistoryToSize(history, 2)
+        assertEquals(listOf("1", "2"), trimmed.map { it.id })
+
+        val trimmedAll = trimHistoryToSize(history, 50)
+        assertEquals(history, trimmedAll)
+
+        val trimmedMin = trimHistoryToSize(history, 0)
+        assertEquals(listOf("1"), trimmedMin.map { it.id })
+    }
 }
